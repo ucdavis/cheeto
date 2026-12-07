@@ -42,10 +42,14 @@ from ...queries import (
     site_to_puppet_legacy,
 )
 from ...yaml import dumps as dumps_yaml, highlight_yaml, print_yaml
+from ...queries.storage import site_automount_storages
 from ._args import (
     confirm_typed,
     group_args,
+    has_mount_option_args,
     has_storage_defaults_args,
+    mount_option_args,
+    mount_option_edits,
     run_per_target,
     site_args,
     storage_defaults_args,
@@ -253,6 +257,10 @@ def _render_site_panel(data: dict) -> Panel:
         'zfs templates',
         '\n'.join(f'{k}: {v}' for k, v in sorted(templates.items()))
         or '[dim](none)[/]',
+    )
+    table.add_row(
+        'mount options',
+        ','.join(storage.get('mount_options') or []) or '[dim](none)[/]',
     )
 
     return Panel(
@@ -485,15 +493,19 @@ def _(parser: ArgParser):
 
 @site_args.apply(required=True)
 @storage_defaults_args.apply(scope='site')
+@mount_option_args.apply(prefix='mount-', scope='site')
 @commands.register('ng', 'site', 'set', 'storage-defaults',
                    help="Set the site's storage defaults: home provisioning "
                         '(parent volume, quota, mount mechanism), NFS export '
-                        'config, and ZFS path templates')
+                        'config, ZFS path templates, and the NFS mount '
+                        'options of every mount at the site')
 async def site_set_storage_defaults(args: Namespace):
     console = Console()
+    mount_edit = has_mount_option_args(args)
+    edits = mount_option_edits(args)
     if not any((args.home_volume, args.home_quota,
                 args.home_automount_map, args.home_static_mount,
-                has_storage_defaults_args(args))):
+                has_storage_defaults_args(args), mount_edit)):
         console.print('[red]Nothing to set; pass at least one option[/]')
         return 1
     if args.home_automount_map and args.home_static_mount:
@@ -511,11 +523,24 @@ async def site_set_storage_defaults(args: Namespace):
             home_automount_map=args.home_automount_map,
             home_static_mount=args.home_static_mount,
             **storage_defaults_kwargs(args),
+            mount_options=edits['replace'],
+            add_mount_options=edits['add'],
+            remove_mount_options=edits['remove'],
+            clear_mount_options=edits['clear'],
         )
     except ValueError as e:
         console.print(f'[red]{e}[/]')
         return 1
     console.print(f'Updated storage defaults for [bold]{args.site}[/]')
+    if mount_edit:
+        site = await find_site_by_name(args.site)
+        n = await site_automount_storages(site).count()
+        options = ','.join(site.storage.mount_options) or '[dim](none)[/]'
+        console.print(f'Site mount options: {options}')
+        console.print(
+            f'{n} automount entries on {args.site} take the site options; '
+            f'a change reaches LDAP at the next sync'
+        )
 
 
 @site_set_storage_defaults.args()

@@ -3,7 +3,8 @@ backfill that links existing volumes to hosts and restores site-level export
 defaults.
 
 A `StorageHost` is the per-`(site, hostname)` record that carries host-tier
-storage defaults (NFS export config, ZFS path templates). Volumes reference
+storage defaults (NFS export config, ZFS path templates, NFS mount option
+overrides). Volumes reference
 it through `StorageVolume.storage_host` while `StorageVolume.host` stays the
 concrete hostname string. See `models/host.py` for the polymorphism rules
 and `queries/storage.py::effective_nfs_export` for precedence.
@@ -29,7 +30,13 @@ from ..queries.storage import (
     list_site_storage_hosts,
 )
 from .base import UNSET, Operation
-from .storage import _find_site, _normalize_ranges, apply_storage_defaults
+from .storage import (
+    _find_site,
+    _normalize_ranges,
+    apply_mount_overrides,
+    apply_storage_defaults,
+    touch_host_automounts,
+)
 
 
 async def _find_storage_host_or_raise(site: Site, hostname: str) -> StorageHost:
@@ -109,7 +116,11 @@ class EditStorageHost(Operation):
     category (same kwarg names as `SetSiteStorageDefaults`, so the CLI
     shares one flag group). The hostname itself is immutable here:
     `StorageVolume.host` strings denormalize it, so a rename needs its own
-    cascading operation."""
+    cascading operation.
+
+    The `*_mount_options` kwargs edit `mount_overrides`, the host tier of
+    the NFS mount options (see `apply_mount_overrides`). When they change
+    it, every automount storage on the host is marked LDAP-dirty."""
 
     op_name = 'edit_storage_host'
 
@@ -125,12 +136,20 @@ class EditStorageHost(Operation):
         clear_nfs_export: bool = False,
         zfs_path_templates: dict[str, str] | None = None,
         clear_zfs_path_templates: list[str] | None = None,
+        add_mount_options: list[str] | None = None,
+        remove_mount_options: list[str] | None = None,
+        unset_mount_options: list[str] | None = None,
+        clear_mount_options: bool = False,
     ) -> None:
         super().__init__(client, author)
+        self._mount_edit = bool(
+            add_mount_options or remove_mount_options
+            or unset_mount_options or clear_mount_options
+        )
         if (
             export_options is UNSET and export_ranges is UNSET
             and not clear_nfs_export and not zfs_path_templates
-            and not clear_zfs_path_templates
+            and not clear_zfs_path_templates and not self._mount_edit
         ):
             raise ValueError('Nothing to edit; pass at least one option')
         self.site_name = site_name
@@ -140,6 +159,10 @@ class EditStorageHost(Operation):
         self.clear_nfs_export = clear_nfs_export
         self.zfs_path_templates = dict(zfs_path_templates or {})
         self.clear_zfs_path_templates = list(clear_zfs_path_templates or [])
+        self.add_mount_options = list(add_mount_options or [])
+        self.remove_mount_options = list(remove_mount_options or [])
+        self.unset_mount_options = list(unset_mount_options or [])
+        self.clear_mount_options = clear_mount_options
         self._changes: dict[str, Any] = {}
 
     async def execute(self, session: AsyncClientSession) -> StorageHost:
@@ -153,6 +176,20 @@ class EditStorageHost(Operation):
             set_templates=self.zfs_path_templates or None,
             unset_templates=self.clear_zfs_path_templates or None,
         )
+        if self._mount_edit:
+            new = apply_mount_overrides(
+                host.mount_overrides,
+                add=self.add_mount_options,
+                remove=self.remove_mount_options,
+                unset=self.unset_mount_options,
+                clear=self.clear_mount_options,
+            )
+            marked = 0
+            if new != host.mount_overrides:
+                host.mount_overrides = new
+                marked = await touch_host_automounts(site, host.hostname)
+            self._changes['mount_overrides'] = new.model_dump()
+            self._changes['storages_marked'] = marked
         await host.save(session=session)
         self._host = host
         return host

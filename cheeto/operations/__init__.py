@@ -110,12 +110,15 @@ from .storage import (
     CreateHomeStorage,
     CreateStaticMount,
     CreateStorageVolume,
+    EditAutomountMap,
+    EditStaticMount,
     EditStorageVolume,
     EditVolumeAllocation,
     ExportPuppetStorage,
     RehomeUser,
     RemoveVolumeAllocation,
     SetStorageMount,
+    SetStorageMountOptions,
     SetVolumeStorageMounts,
 )
 from .storage_host import (

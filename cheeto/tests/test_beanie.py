@@ -109,6 +109,7 @@ from ..operations import (
     SyncSlurm,
     SyncUserToLDAP,
 )
+from ..queries.storage import MountOptionResolver, effective_mount_options
 from ..queries.user import root_authorized_keys_text, root_ssh_keys
 
 from .conftest import MONGODB_PORT, access_links, seed_access_status_groups, status_link
@@ -518,7 +519,7 @@ class TestStorageModel:
         await storage.insert()
         assert volume.quota is None
         assert storage.mount_path == ''
-        assert storage.mount_options == []
+        assert effective_mount_options(storage, host=None, site=site) == ([], {})
 
     async def test_backend_config_exclusivity(self, beanie_client):
         _, _, site = await _seed_storage_actors('bce', 20023)
@@ -596,9 +597,16 @@ class TestStorageModel:
             mount_overrides=MountOverrides(options=['rw', 'nosuid']),
         )
         assert merged.mount_path == '/group/mergedmnt'
-        assert merged.mount_options == ['actimeo=60', 'vers=4.2']
+        options, sources = effective_mount_options(
+            merged, host=None, site=site,
+        )
+        assert options == ['actimeo=60', 'vers=4.2']
+        assert sources == {'vers=4.2': 'map', 'actimeo=60': 'storage'}
         assert replaced.mount_path == '/group/replaced'  # falls back to name
-        assert replaced.mount_options == ['rw', 'nosuid']
+        # A full replacement keeps the order it was written in.
+        assert effective_mount_options(
+            replaced, host=None, site=site,
+        )[0] == ['rw', 'nosuid']
 
     async def test_static_mount_path_math(self, beanie_client):
         user, group, site = await _seed_storage_actors('smath', 20026)
@@ -624,7 +632,10 @@ class TestStorageModel:
             static_mount=smount,
         )
         assert child_storage.mount_path == '/home/smath'
-        assert child_storage.mount_options == ['defaults', '_netdev', 'vers=4.2']
+        # Static options keep their fstab order.
+        assert effective_mount_options(
+            child_storage, host=None, site=site,
+        )[0] == ['defaults', '_netdev', 'vers=4.2']
 
         # equal path → the mount path itself
         root_storage = Storage(
@@ -4605,6 +4616,8 @@ class _FakeLDAPManager:
         self.group_writes: list[str] = []
         self.deleted_groups: list[str] = []
         self.automount_writes: list[str] = []
+        # '<map>:<mount>' -> the options token of the last write
+        self.automount_options: dict[str, str] = {}
 
     def user_dn(self, username: str) -> str:
         return f'uid={username},ou=people'
@@ -4650,6 +4663,7 @@ class _FakeLDAPManager:
     async def upsert_automount(self, *, mountname, mapname, host, path,
                                options) -> None:
         self.automount_writes.append(f'{mapname}:{mountname}')
+        self.automount_options[f'{mapname}:{mountname}'] = options
 
     @property
     def write_count(self) -> int:
@@ -7152,6 +7166,7 @@ class TestSiteStorageSettings:
             'home_static_mount': None,
             'nfs_export': None,
             'zfs_path_templates': {},
+            'mount_options': [],
         }
 
     async def test_resolve_settings_static_mount(self, beanie_client):
@@ -7187,6 +7202,7 @@ class TestSiteStorageSettings:
             'home_static_mount': None,
             'nfs_export': None,
             'zfs_path_templates': {},
+            'mount_options': [],
         }
 
 
@@ -7269,7 +7285,9 @@ class TestCreateHomeStorageOp:
         assert fetched.automount_map is None
         assert fetched.static_mount is not None
         assert fetched.mount_path == '/home/hsuser'
-        assert fetched.mount_options == ['defaults', 'vers=4.2']
+        site = await Site.find_one(Site.name == 'hs_site')
+        resolver = await MountOptionResolver.load(site, storages=[fetched])
+        assert resolver.for_storage(fetched)[0] == ['defaults', 'vers=4.2']
 
     async def test_host_escape_hatch(self, beanie_client):
         site = Site(name='hs_site', fqdn='hs.test')
@@ -8389,10 +8407,17 @@ class TestStorageMountManagement:
                       mount_name='mm3').insert()
 
         storage = await get_storage(site, 'mm3')
-        panel = _render_storage_panel(storage)   # exercises every property
+        site.storage.mount_options = ['nconnect=4']
+        resolver = await MountOptionResolver.load(site, storages=[storage])
+        panel = _render_storage_panel(   # exercises every property
+            storage, mount=resolver.for_storage(storage),
+        )
         buf = io.StringIO()
         RichConsole(file=buf, width=120).print(panel)
         out = buf.getvalue()
+        assert 'nconnect=4,vers=4.2' in out   # effective mount options
+        assert 'site: nconnect=4' in out      # ... and the tier of each
+        assert 'map: vers=4.2' in out
         # storage + backing-volume + mount-mechanism detail all present
         assert 'mm3' in out
         assert 'home/mm3' in out          # backing volume name
@@ -10756,3 +10781,367 @@ class TestExportPuppetStorageDefaults:
         entry, = data['zfs']['group']['nas-b']
         assert entry['export_options'] == 'rw,b'          # volume's site
         assert entry['export_ranges'] == ['10.3.0.0/16']   # volume's host
+
+
+# ---------------------------------------------------------------------------
+# NFS mount option tiers (site -> map -> host -> storage)
+# ---------------------------------------------------------------------------
+
+
+class TestMountOptionTiers:
+    """The site and host tiers of the mount options: the operations that
+    edit them, which storages they mark LDAP-dirty, and what the automount
+    sync then writes. The pure merge rules are in test_mount_options.py."""
+
+    async def _seed(self, prefix, uid):
+        """One site with two storage hosts. `<prefix>a` and `<prefix>b` are
+        automount group storages on nas01 / nas02; `<prefix>n` has no mount
+        mechanism."""
+        user, group, site = await _seed_storage_actors(prefix, uid)
+        await _seed_storage_host(site, 'nas01')
+        await _seed_storage_host(site, 'nas02')
+        vol1 = await _seed_volume(site, name='v1', host='nas01',
+                                  host_path='/nas01/v1')
+        vol2 = await _seed_volume(site, name='v2', host='nas02',
+                                  host_path='/nas02/v2')
+        amap = AutomountMap(
+            name='group', site=site, prefix='/group',
+            options=['fstype=nfs', 'vers=4.2'],
+        )
+        await amap.insert()
+        for name, volume, mapped in (
+            (f'{prefix}a', vol1, True),
+            (f'{prefix}b', vol2, True),
+            (f'{prefix}n', vol1, False),
+        ):
+            await Storage(
+                name=name, site=site, category='group', owner=user,
+                group=group, volume=volume,
+                automount_map=amap if mapped else None,
+            ).insert()
+        return site
+
+    async def _sync(self, client, site, ldap):
+        """Run the automount sync; return the entries it wrote this run."""
+        before = len(ldap.automount_writes)
+        await SyncSiteAutomounts.run(
+            client, None, sitename=site.name, ldap=ldap,
+        )
+        return sorted(ldap.automount_writes[before:])
+
+    async def test_site_tier(self, beanie_client):
+        from cheeto.operations import SetSiteStorageDefaults
+        from cheeto.queries import resolve_site_storage_settings
+        site = await self._seed('mts', 78100)
+        other = await self._seed('mto', 78110)
+        ldap = _FakeLDAPManager()
+        assert await self._sync(beanie_client, site, ldap) == [
+            'auto.group:mtsa', 'auto.group:mtsb',
+        ]
+        await self._sync(beanie_client, other, ldap)
+        assert ldap.automount_options['auto.group:mtsa'] == '-fstype=nfs,vers=4.2'
+
+        await SetSiteStorageDefaults.run(
+            beanie_client, None, sitename=site.name,
+            add_mount_options=['nconnect=4'],
+        )
+        site = await Site.get(site.id)
+        assert site.storage.mount_options == ['nconnect=4']
+        resolved = await resolve_site_storage_settings(site.storage)
+        assert resolved['mount_options'] == ['nconnect=4']
+
+        # Every automount storage at the site is dirty; the other site and
+        # the unmounted storage are not.
+        assert await self._sync(beanie_client, site, ldap) == [
+            'auto.group:mtsa', 'auto.group:mtsb',
+        ]
+        assert await self._sync(beanie_client, other, ldap) == []
+        assert (
+            ldap.automount_options['auto.group:mtsa']
+            == '-fstype=nfs,nconnect=4,vers=4.2'
+        )
+
+        # The same edit again changes nothing and marks nothing.
+        await SetSiteStorageDefaults.run(
+            beanie_client, None, sitename=site.name,
+            add_mount_options=['nconnect=4'],
+        )
+        assert await self._sync(beanie_client, site, ldap) == []
+        # An edit of another storage default marks nothing.
+        await SetSiteStorageDefaults.run(
+            beanie_client, None, sitename=site.name, export_options='rw',
+        )
+        assert await self._sync(beanie_client, site, ldap) == []
+
+        # Key-aware replace, then remove by bare key.
+        await SetSiteStorageDefaults.run(
+            beanie_client, None, sitename=site.name,
+            mount_options=['nconnect=8', 'noatime'],
+            remove_mount_options=['noatime'],
+        )
+        site = await Site.get(site.id)
+        assert site.storage.mount_options == ['nconnect=8']
+        with pytest.raises(ValueError, match="'nconect' is not set"):
+            await SetSiteStorageDefaults.run(
+                beanie_client, None, sitename=site.name,
+                remove_mount_options=['nconect'],
+            )
+        with pytest.raises(ValueError, match='Invalid mount option'):
+            await SetSiteStorageDefaults.run(
+                beanie_client, None, sitename=site.name,
+                add_mount_options=['bad option'],
+            )
+        await SetSiteStorageDefaults.run(
+            beanie_client, None, sitename=site.name, clear_mount_options=True,
+        )
+        site = await Site.get(site.id)
+        assert site.storage.mount_options == []
+        assert await self._sync(beanie_client, site, ldap) == [
+            'auto.group:mtsa', 'auto.group:mtsb',
+        ]
+        assert ldap.automount_options['auto.group:mtsa'] == '-fstype=nfs,vers=4.2'
+
+        hist = await History.find(
+            History.op == 'set_site_storage_defaults',
+        ).sort('+timestamp').to_list()
+        assert hist[0].changes['mount_options'] == ['nconnect=4']
+        assert hist[0].changes['storages_marked'] == 2
+        assert hist[1].changes['storages_marked'] == 0      # no change
+        assert 'mount_options' not in hist[2].changes       # export-only
+
+    async def test_host_tier(self, beanie_client):
+        from cheeto.operations import EditStorageHost
+        from cheeto.queries import find_storage_host
+        site = await self._seed('mth', 78200)
+        ldap = _FakeLDAPManager()
+        await self._sync(beanie_client, site, ldap)
+        site.storage.mount_options = ['nconnect=4']
+        await site.save()
+
+        host = await EditStorageHost.run(
+            beanie_client, None, site_name=site.name, hostname='nas01',
+            add_mount_options=['nconnect=8'], remove_mount_options=['vers'],
+        )
+        assert host.mount_overrides.add_options == ['nconnect=8']
+        assert host.mount_overrides.remove_options == ['vers']
+        # Only the storage on nas01 is dirty (the direct site save above
+        # marks nothing: the site tier is marked by its operation).
+        assert await self._sync(beanie_client, site, ldap) == [
+            'auto.group:mtha',
+        ]
+        assert ldap.automount_options['auto.group:mtha'] == '-fstype=nfs,nconnect=8'
+
+        # --unset returns the key to the lower tiers.
+        await EditStorageHost.run(
+            beanie_client, None, site_name=site.name, hostname='nas01',
+            unset_mount_options=['nconnect'],
+        )
+        host = await find_storage_host(site, 'nas01')
+        assert host.mount_overrides.add_options == []
+        assert host.mount_overrides.remove_options == ['vers']
+        assert await self._sync(beanie_client, site, ldap) == [
+            'auto.group:mtha',
+        ]
+        assert ldap.automount_options['auto.group:mtha'] == '-fstype=nfs,nconnect=4'
+
+        # An export-only edit marks nothing.
+        await EditStorageHost.run(
+            beanie_client, None, site_name=site.name, hostname='nas01',
+            export_options='rw',
+        )
+        assert await self._sync(beanie_client, site, ldap) == []
+
+        await EditStorageHost.run(
+            beanie_client, None, site_name=site.name, hostname='nas01',
+            clear_mount_options=True,
+        )
+        host = await find_storage_host(site, 'nas01')
+        assert host.mount_overrides.is_empty()
+        with pytest.raises(ValueError, match='Nothing to edit'):
+            await EditStorageHost.run(
+                beanie_client, None, site_name=site.name, hostname='nas01',
+            )
+        hist = await History.find(
+            History.op == 'edit_storage_host',
+        ).sort('+timestamp').to_list()
+        assert hist[0].changes['mount_overrides']['add_options'] == ['nconnect=8']
+        assert hist[0].changes['storages_marked'] == 1
+        assert 'mount_overrides' not in hist[2].changes     # export-only
+
+    async def test_edit_automount_map(self, beanie_client):
+        from cheeto.operations import EditAutomountMap
+        site = await self._seed('mtm', 78300)
+        ldap = _FakeLDAPManager()
+        await self._sync(beanie_client, site, ldap)
+
+        amap = await EditAutomountMap.run(
+            beanie_client, None, site_name=site.name, name='group',
+            add_options=['acl', 'vers=3'],
+        )
+        assert amap.options == ['fstype=nfs', 'vers=3', 'acl']
+        assert await self._sync(beanie_client, site, ldap) == [
+            'auto.group:mtma', 'auto.group:mtmb',
+        ]
+        assert ldap.automount_options['auto.group:mtma'] == '-acl,fstype=nfs,vers=3'
+
+        # A no-op edit is not saved, so the map hook marks nothing.
+        await EditAutomountMap.run(
+            beanie_client, None, site_name=site.name, name='group',
+            add_options=['acl'],
+        )
+        assert await self._sync(beanie_client, site, ldap) == []
+
+        amap = await EditAutomountMap.run(
+            beanie_client, None, site_name=site.name, name='group',
+            options=['fstype=nfs', 'vers=4.2', 'actimeo=60'],
+            remove_options=['actimeo'],
+        )
+        assert amap.options == ['fstype=nfs', 'vers=4.2']
+
+        with pytest.raises(ValueError, match='is not set'):
+            await EditAutomountMap.run(
+                beanie_client, None, site_name=site.name, name='group',
+                remove_options=['acl'],
+            )
+        with pytest.raises(ValueError, match='does not exist'):
+            await EditAutomountMap.run(
+                beanie_client, None, site_name=site.name, name='nope',
+                add_options=['acl'],
+            )
+        with pytest.raises(ValueError, match='Nothing to edit'):
+            await EditAutomountMap.run(
+                beanie_client, None, site_name=site.name, name='group',
+            )
+        hist = await History.find(
+            History.op == 'edit_automount_map',
+        ).sort('+timestamp').to_list()
+        assert hist[0].changes['options'] == ['fstype=nfs', 'vers=3', 'acl']
+        assert hist[0].changes['storages_marked'] == 2
+        assert hist[1].changes['changed'] is False
+
+    async def test_edit_static_mount(self, beanie_client):
+        from cheeto.operations import EditStaticMount
+        from cheeto.queries.storage import list_site_static_mounts
+        site = await self._seed('mtx', 78400)
+        volume = await StorageVolume.find_one(
+            StorageVolume.name == 'v1', StorageVolume.site.id == site.id,
+        )
+        await StaticMount(
+            name='v1static', site=site, fstype='nfs4', volume=volume,
+            mount_path='/mnt/v1', options=['defaults', 'vers=4.2'],
+        ).insert()
+        await StaticMount(
+            name='cvmfs', site=site, fstype='cvmfs', spec='cvmfs2#x',
+            mount_path='/cvmfs/x', options=['ro'],
+        ).insert()
+
+        smount = await EditStaticMount.run(
+            beanie_client, None, site_name=site.name, name='v1static',
+            add_options=['_netdev'], remove_options=['defaults'],
+        )
+        assert smount.options == ['vers=4.2', '_netdev']
+        with pytest.raises(ValueError, match='does not exist'):
+            await EditStaticMount.run(
+                beanie_client, None, site_name=site.name, name='nope',
+                add_options=['a'],
+            )
+
+        # The site and host tiers reach an NFS static mount, not cvmfs.
+        site.storage.mount_options = ['nconnect=4']
+        await site.save()
+        host = await StorageHost.find_one(
+            StorageHost.hostname == 'nas01', StorageHost.site.id == site.id,
+        )
+        host.mount_overrides = MountOverrides(add_options=['noatime'])
+        await host.save()
+        mounts = await list_site_static_mounts(site)
+        resolver = await MountOptionResolver.load(site, static_mounts=mounts)
+        effective = {
+            m.name: resolver.for_static_mount(m)[0] for m in mounts
+        }
+        assert effective == {
+            'cvmfs': ['ro'],
+            'v1static': ['nconnect=4', 'vers=4.2', '_netdev', 'noatime'],
+        }
+
+    async def test_set_storage_mount_options(self, beanie_client):
+        from cheeto.operations import SetStorageMountOptions
+        site = await self._seed('mtg', 78500)
+        ldap = _FakeLDAPManager()
+        await self._sync(beanie_client, site, ldap)
+
+        storage = await SetStorageMountOptions.run(
+            beanie_client, None, site_name=site.name, name='mtga',
+            add_options=['nconnect=16'], remove_options=['vers'],
+        )
+        assert storage.mount_overrides.add_options == ['nconnect=16']
+        assert storage.mount_overrides.remove_options == ['vers']
+        # Its own fingerprint dirties it; the sibling is untouched.
+        assert await self._sync(beanie_client, site, ldap) == [
+            'auto.group:mtga',
+        ]
+        assert ldap.automount_options['auto.group:mtga'] == '-fstype=nfs,nconnect=16'
+
+        storage = await SetStorageMountOptions.run(
+            beanie_client, None, site_name=site.name, name='mtga',
+            options=['ro', 'vers=3'],
+        )
+        assert storage.mount_overrides == MountOverrides(options=['ro', 'vers=3'])
+        with pytest.raises(ValueError, match='full mount option'):
+            await SetStorageMountOptions.run(
+                beanie_client, None, site_name=site.name, name='mtga',
+                add_options=['noatime'],
+            )
+        storage = await SetStorageMountOptions.run(
+            beanie_client, None, site_name=site.name, name='mtga', clear=True,
+        )
+        assert storage.mount_overrides.is_empty()
+
+        with pytest.raises(ValueError, match='no automount map'):
+            await SetStorageMountOptions.run(
+                beanie_client, None, site_name=site.name, name='mtgn',
+                add_options=['noatime'],
+            )
+        with pytest.raises(ValueError, match='does not exist'):
+            await SetStorageMountOptions.run(
+                beanie_client, None, site_name=site.name, name='nope',
+                add_options=['noatime'],
+            )
+        with pytest.raises(ValueError, match='Nothing to edit'):
+            await SetStorageMountOptions.run(
+                beanie_client, None, site_name=site.name, name='mtga',
+            )
+
+    async def test_cross_site_volume_uses_volume_host(self, beanie_client):
+        """Site tier = the storage's site; host tier = the volume's host
+        record, at the volume's site."""
+        from cheeto.operations import EditStorageHost
+        site_a = await self._seed('mta', 78600)
+        site_b = await self._seed('mtb', 78610)
+        user = await User.find_one(User.name == 'mta')
+        group = await Group.find_one(Group.name == 'mta')
+        amap = await AutomountMap.find_one(AutomountMap.site.id == site_a.id)
+        remote = await StorageVolume.find_one(
+            StorageVolume.name == 'v1', StorageVolume.site.id == site_b.id,
+        )
+        await Storage(
+            name='mtaremote', site=site_a, category='group', owner=user,
+            group=group, volume=remote, automount_map=amap,
+        ).insert()
+        ldap = _FakeLDAPManager()
+        await self._sync(beanie_client, site_a, ldap)
+        site_a.storage.mount_options = ['nconnect=4']
+        await site_a.save()
+
+        await EditStorageHost.run(
+            beanie_client, None, site_name=site_b.name, hostname='nas01',
+            add_mount_options=['noatime'],
+        )
+        # nas01 at site B backs the remote storage, not site A's own nas01.
+        assert await self._sync(beanie_client, site_a, ldap) == [
+            'auto.group:mtaremote',
+        ]
+        assert (
+            ldap.automount_options['auto.group:mtaremote']
+            == '-fstype=nfs,nconnect=4,noatime,vers=4.2'
+        )
