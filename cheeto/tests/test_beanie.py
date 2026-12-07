@@ -8413,7 +8413,9 @@ class TestStorageMountManagement:
             storage, mount=resolver.for_storage(storage),
         )
         buf = io.StringIO()
-        RichConsole(file=buf, width=120).print(panel)
+        # force_terminal=False: CI sets FORCE_COLOR, and ANSI codes would
+        # split the styled `site:` label from its value.
+        RichConsole(file=buf, width=120, force_terminal=False).print(panel)
         out = buf.getvalue()
         assert 'nconnect=4,vers=4.2' in out   # effective mount options
         assert 'site: nconnect=4' in out      # ... and the tier of each
