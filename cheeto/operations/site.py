@@ -385,7 +385,11 @@ class SetSiteStorageDefaults(Operation):
     config, ZFS path templates). Only the kwargs passed are changed; the
     embedded validator enforces automount/static exclusivity (clear one by
     setting the other). Export/template kwargs use `UNSET` semantics (see
-    `operations/storage.py::apply_storage_defaults`)."""
+    `operations/storage.py::apply_storage_defaults`).
+
+    The `*mount_options` kwargs edit `Site.storage.mount_options`, the site
+    tier of the NFS mount options (see `edit_option_list`). When they
+    change it, every automount storage at the site is marked LDAP-dirty."""
 
     op_name = 'set_site_storage_defaults'
 
@@ -404,9 +408,17 @@ class SetSiteStorageDefaults(Operation):
         clear_nfs_export: bool = False,
         zfs_path_templates: dict[str, str] | None = None,
         clear_zfs_path_templates: list[str] | None = None,
+        mount_options: Any = UNSET,
+        add_mount_options: list[str] | None = None,
+        remove_mount_options: list[str] | None = None,
+        clear_mount_options: bool = False,
     ) -> None:
         super().__init__(client, author)
         self.sitename = sitename
+        self.mount_options = mount_options
+        self.add_mount_options = list(add_mount_options or [])
+        self.remove_mount_options = list(remove_mount_options or [])
+        self.clear_mount_options = clear_mount_options
         self.home_volume = home_volume
         self.home_quota = home_quota
         self.home_automount_map = home_automount_map
@@ -420,7 +432,11 @@ class SetSiteStorageDefaults(Operation):
 
     async def execute(self, session: AsyncClientSession) -> None:
         from ..models.storage import AutomountMap, StaticMount, StorageVolume
-        from .storage import apply_storage_defaults
+        from .storage import (
+            apply_storage_defaults,
+            edit_option_list,
+            touch_site_automounts,
+        )
 
         site = await Site.find_one(Site.name == self.sitename)
         if site is None:
@@ -475,6 +491,24 @@ class SetSiteStorageDefaults(Operation):
             set_templates=self.zfs_path_templates or None,
             unset_templates=self.clear_zfs_path_templates or None,
         )
+
+        if (
+            self.mount_options is not UNSET or self.add_mount_options
+            or self.remove_mount_options or self.clear_mount_options
+        ):
+            new = edit_option_list(
+                site.storage.mount_options,
+                replace=self.mount_options,
+                add=self.add_mount_options,
+                remove=self.remove_mount_options,
+                clear=self.clear_mount_options,
+            )
+            marked = 0
+            if new != site.storage.mount_options:
+                site.storage.mount_options = new
+                marked = await touch_site_automounts(site)
+            self._defaults_changes['mount_options'] = list(new)
+            self._defaults_changes['storages_marked'] = marked
 
         await site.save(session=session)
 

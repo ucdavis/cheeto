@@ -227,6 +227,75 @@ def storage_defaults_kwargs(args) -> dict:
     }
 
 
+@arggroup('mount_options')
+def mount_option_args(parser: ArgParser, prefix: str = '',
+                      scope: str = 'mount', overrides: bool = False,
+                      replace: bool = True, clear: bool = True):
+    """Flags that edit a list of NFS mount options. `prefix` namespaces the
+    flags on commands that carry other option flags (`mount-` gives
+    `--add-mount-option`); the dests are fixed, so `mount_option_edits`
+    reads every variant. `overrides=True` is for a `MountOverrides` tier
+    (storage host, storage): it adds `--unset-*option` and words the help
+    for inherited options. `replace` / `clear` drop those flags."""
+    inherited = ' inherited' if overrides else ''
+    if replace:
+        parser.add_argument(
+            f'--{prefix}options', dest='mount_opt_set', nargs='+',
+            action='extend', default=None, metavar='OPTION',
+            help=(f'Replace every{inherited} mount option of the {scope} '
+                  'with this list'),
+        )
+    parser.add_argument(
+        f'--add-{prefix}option', dest='mount_opt_add', nargs='+',
+        action='extend', default=None, metavar='OPTION',
+        help=(f'Add mount options to the {scope} (e.g. nconnect=4); an '
+              'option replaces one with the same key'),
+    )
+    parser.add_argument(
+        f'--remove-{prefix}option', dest='mount_opt_remove', nargs='+',
+        action='extend', default=None, metavar='OPTION',
+        help=(f'Remove{inherited} mount options on the {scope}: a bare key '
+              '(nconnect) or an exact option (vers=4.2)'),
+    )
+    if overrides:
+        parser.add_argument(
+            f'--unset-{prefix}option', dest='mount_opt_unset', nargs='+',
+            action='extend', default=None, metavar='KEY',
+            help=(f'Drop the {scope}-level add/remove entries for these '
+                  'option keys, so the inherited value applies again'),
+        )
+    if clear:
+        parser.add_argument(
+            f'--clear-{prefix}options', dest='mount_opt_clear',
+            action='store_true', default=False,
+            help=f'Remove every {scope}-level mount option setting',
+        )
+
+
+def has_mount_option_args(args) -> bool:
+    return any((
+        getattr(args, 'mount_opt_set', None),
+        getattr(args, 'mount_opt_add', None),
+        getattr(args, 'mount_opt_remove', None),
+        getattr(args, 'mount_opt_unset', None),
+        getattr(args, 'mount_opt_clear', False),
+    ))
+
+
+def mount_option_edits(args) -> dict:
+    """The `mount_option_args` flags as `replace` / `add` / `remove` /
+    `unset` / `clear` values (argparse None -> UNSET for `replace`); each
+    command maps them onto its operation's kwarg names."""
+    replace = getattr(args, 'mount_opt_set', None)
+    return {
+        'replace': UNSET if replace is None else replace,
+        'add': getattr(args, 'mount_opt_add', None),
+        'remove': getattr(args, 'mount_opt_remove', None),
+        'unset': getattr(args, 'mount_opt_unset', None),
+        'clear': getattr(args, 'mount_opt_clear', False),
+    }
+
+
 def confirm_typed(console, kind: str, name: str, force: bool = False) -> bool:
     """Typed-name confirmation for destructive commands: the operator must
     re-type the object's exact name. `force=True` skips the prompt.

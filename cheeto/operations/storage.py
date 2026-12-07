@@ -29,8 +29,15 @@ from ..models.storage import (
     ZFSConfig,
     _join_host_path,
 )
+from ..models.ldap_sync import ldap_touch, queue_ldap_touch
 from ..models.storage_defaults import (
     StorageDefaults,
+    mount_option_key,
+    mount_option_matches,
+    normalize_mount_option_patterns,
+    normalize_mount_options,
+    overlay_mount_options,
+    remove_mount_options,
     render_host_path,
     validate_zfs_path_templates,
 )
@@ -40,8 +47,11 @@ from ..queries.storage import (
     effective_zfs_path_template,
     find_storage_host,
     get_storage,
+    host_volume_ids,
     list_site_volumes,
+    site_automount_storages,
     storage_hosts_by_site,
+    volume_automount_storages,
 )
 from ..utils import size_to_megs_exact
 from .base import UNSET, Operation
@@ -166,6 +176,150 @@ def apply_storage_defaults(
         }
         changes['zfs_path_templates'] = dict(set_templates)
     return changes
+
+
+# ---------------------------------------------------------------------------
+# NFS mount options (shared by site, host, map, static-mount, storage ops)
+# ---------------------------------------------------------------------------
+
+
+def edit_option_list(
+    current: list[str],
+    *,
+    replace: Any = UNSET,
+    add: list[str] | None = None,
+    remove: list[str] | None = None,
+    clear: bool = False,
+) -> list[str]:
+    """Return an edited copy of a FLAT mount-option list
+    (`Site.storage.mount_options`, `AutomountMap.options`,
+    `StaticMount.options`). `replace` swaps the whole list (`UNSET` leaves
+    it); `remove` then `add` edit it per option key; `clear` empties it and
+    is exclusive with the others. A `remove` pattern that matches nothing is
+    a ValueError, so a typo does not pass as a no-op."""
+    if clear and (replace is not UNSET or add or remove):
+        raise ValueError(
+            'clear is exclusive with setting, adding or removing mount options'
+        )
+    if clear:
+        return []
+    result = list(current)
+    if replace is not UNSET:
+        result = normalize_mount_options(replace)
+    if remove:
+        patterns = normalize_mount_option_patterns(remove)
+        for pattern in patterns:
+            if not any(mount_option_matches(pattern, t) for t in result):
+                raise ValueError(
+                    f'Mount option {pattern!r} is not set; current options: '
+                    f'{",".join(result) or "(none)"}'
+                )
+        result = remove_mount_options(result, patterns)
+    if add:
+        result = overlay_mount_options(result, normalize_mount_options(add))
+    return result
+
+
+def apply_mount_overrides(
+    current: MountOverrides,
+    *,
+    replace: Any = UNSET,
+    add: list[str] | None = None,
+    remove: list[str] | None = None,
+    unset: list[str] | None = None,
+    clear: bool = False,
+) -> MountOverrides:
+    """Return an edited copy of a `MountOverrides` tier
+    (`StorageHost.mount_overrides`, `Storage.mount_overrides`).
+
+    - `replace` sets `options`, the full replacement of everything below
+      the tier, and drops the tier's add/remove entries.
+    - `add` puts tokens in `add_options` (per key) and drops a
+      `remove_options` pattern that would remove them again.
+    - `remove` puts patterns in `remove_options` and drops the matching
+      `add_options`. The pattern is not checked against the inherited list:
+      that list differs per storage.
+    - `unset` takes option KEYS and drops them from both lists, so the tier
+      below applies again.
+    - `clear` empties the tier; exclusive with the others.
+
+    `add`/`remove`/`unset` are refused while a full replacement is set:
+    the resolver would ignore them."""
+    edits = bool(add or remove or unset)
+    if clear and (replace is not UNSET or edits):
+        raise ValueError(
+            'clear is exclusive with setting, adding, removing or unsetting '
+            'mount options'
+        )
+    if clear:
+        return MountOverrides()
+    if replace is not UNSET:
+        if edits:
+            raise ValueError(
+                'a full mount option replacement is exclusive with adding, '
+                'removing or unsetting options'
+            )
+        return MountOverrides(options=normalize_mount_options(replace))
+    if edits and current.options:
+        raise ValueError(
+            f'a full mount option replacement is set '
+            f'({",".join(current.options)}); change it as a whole or clear it '
+            f'before adding, removing or unsetting options'
+        )
+    adds = list(current.add_options)
+    removes = list(current.remove_options)
+    if unset:
+        keys = {
+            mount_option_key(p) for p in normalize_mount_option_patterns(unset)
+        }
+        adds = [t for t in adds if mount_option_key(t) not in keys]
+        removes = [p for p in removes if mount_option_key(p) not in keys]
+    if remove:
+        patterns = normalize_mount_option_patterns(remove)
+        adds = remove_mount_options(adds, patterns)
+        removes = list(dict.fromkeys(removes + patterns))
+    if add:
+        tokens = normalize_mount_options(add)
+        removes = [
+            p for p in removes
+            if not any(mount_option_matches(p, t) for t in tokens)
+        ]
+        adds = overlay_mount_options(adds, tokens)
+    return MountOverrides(
+        options=list(current.options), add_options=adds,
+        remove_options=removes,
+    )
+
+
+# Site- and host-tier mount options change the LDAP projection of Storage
+# rows, but live on Site / StorageHost. Those documents are saved for many
+# unrelated reasons, so an unconditional propagation hook (the AutomountMap
+# pattern) would sync every automount entry at the site again on each save.
+# The operations that edit the tiers call these instead, and only when the
+# options changed. `queue_ldap_touch` defers the write past the operation's
+# transaction; the returned count is taken now, for describe().
+
+
+async def touch_site_automounts(site: Site) -> int:
+    """Mark every automount storage at `site` LDAP-dirty; return how many."""
+    count = await site_automount_storages(site).count()
+    await queue_ldap_touch(
+        lambda: site_automount_storages(site).update_many(ldap_touch())
+    )
+    return count
+
+
+async def touch_host_automounts(site: Site, hostname: str) -> int:
+    """Mark every automount storage whose volume is on `hostname` at `site`
+    LDAP-dirty; return how many."""
+    volume_ids = await host_volume_ids(site, hostname)
+    if not volume_ids:
+        return 0
+    count = await volume_automount_storages(volume_ids).count()
+    await queue_ldap_touch(
+        lambda: volume_automount_storages(volume_ids).update_many(ldap_touch())
+    )
+    return count
 
 
 async def _resolve_storage_host(site: Site, hostname: str) -> StorageHost:
@@ -1342,6 +1496,200 @@ class SetVolumeStorageMounts(Operation):
             'mechanism': self._mechanism,
             'storages_updated': self._updated,
             'warnings': list(self._warnings),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Mount options on maps, static mounts and storages
+# ---------------------------------------------------------------------------
+#
+# The site and host tiers are edited by SetSiteStorageDefaults
+# (operations/site.py) and EditStorageHost (operations/storage_host.py).
+
+
+def _require_option_edit(replace: Any, *edits: Any) -> None:
+    if replace is UNSET and not any(edits):
+        raise ValueError('Nothing to edit; pass at least one option')
+
+
+class EditAutomountMap(Operation):
+    """Edit the base mount options of an AutomountMap: replace the list, or
+    remove and add options per key. Every storage on the map is marked
+    LDAP-dirty by the map's propagation hook, so a no-op edit is not saved.
+    The prefix is immutable here: it is part of every entry's mount path."""
+
+    op_name = 'edit_automount_map'
+
+    def __init__(
+        self,
+        client: AsyncMongoClient,
+        author: User | None,
+        *,
+        site_name: str,
+        name: str,
+        options: Any = UNSET,
+        add_options: list[str] | None = None,
+        remove_options: list[str] | None = None,
+    ) -> None:
+        super().__init__(client, author)
+        _require_option_edit(options, add_options, remove_options)
+        self.site_name = site_name
+        self.name = name
+        self.options = options
+        self.add_options = list(add_options or [])
+        self.remove_options = list(remove_options or [])
+        self._result: list[str] = []
+        self._changed = False
+        self._marked = 0
+
+    async def execute(self, session: AsyncClientSession) -> AutomountMap:
+        site = await _find_site(self.site_name)
+        amap, _ = await _resolve_mount_target(site, self.name, None)
+        new = edit_option_list(
+            amap.options, replace=self.options, add=self.add_options,
+            remove=self.remove_options,
+        )
+        self._result = new
+        self._changed = new != amap.options
+        if self._changed:
+            amap.options = new
+            await amap.save(session=session)
+            self._marked = await Storage.find(
+                Storage.automount_map.id == amap.id,
+            ).count()
+        return amap
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            'site': self.site_name,
+            'name': self.name,
+            'options': list(self._result),
+            'changed': self._changed,
+            'storages_marked': self._marked,
+        }
+
+
+class EditStaticMount(Operation):
+    """Edit the mount options of a StaticMount: replace the list, or remove
+    and add options per key. Static mounts are not projected into LDAP, so
+    nothing is marked dirty."""
+
+    op_name = 'edit_static_mount'
+
+    def __init__(
+        self,
+        client: AsyncMongoClient,
+        author: User | None,
+        *,
+        site_name: str,
+        name: str,
+        options: Any = UNSET,
+        add_options: list[str] | None = None,
+        remove_options: list[str] | None = None,
+    ) -> None:
+        super().__init__(client, author)
+        _require_option_edit(options, add_options, remove_options)
+        self.site_name = site_name
+        self.name = name
+        self.options = options
+        self.add_options = list(add_options or [])
+        self.remove_options = list(remove_options or [])
+        self._result: list[str] = []
+        self._changed = False
+
+    async def execute(self, session: AsyncClientSession) -> StaticMount:
+        site = await _find_site(self.site_name)
+        _, smount = await _resolve_mount_target(site, None, self.name)
+        new = edit_option_list(
+            smount.options, replace=self.options, add=self.add_options,
+            remove=self.remove_options,
+        )
+        self._result = new
+        self._changed = new != smount.options
+        if self._changed:
+            smount.options = new
+            await smount.save(session=session)
+        return smount
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            'site': self.site_name,
+            'name': self.name,
+            'options': list(self._result),
+            'changed': self._changed,
+        }
+
+
+class SetStorageMountOptions(Operation):
+    """Set the mount-option overrides of one automount Storage (its
+    `mount_overrides`, the most specific tier). See `apply_mount_overrides`
+    for the kwargs. Refused for a storage without an automount map: a
+    static mount is one fstab line for many storages, so its options are
+    edited on the StaticMount."""
+
+    op_name = 'set_storage_mount_options'
+
+    def __init__(
+        self,
+        client: AsyncMongoClient,
+        author: User | None,
+        *,
+        site_name: str,
+        name: str,
+        category: str | None = None,
+        options: Any = UNSET,
+        add_options: list[str] | None = None,
+        remove_options: list[str] | None = None,
+        unset_options: list[str] | None = None,
+        clear: bool = False,
+    ) -> None:
+        super().__init__(client, author)
+        _require_option_edit(
+            options, add_options, remove_options, unset_options, clear,
+        )
+        self.site_name = site_name
+        self.name = name
+        self.category = category
+        self.options = options
+        self.add_options = list(add_options or [])
+        self.remove_options = list(remove_options or [])
+        self.unset_options = list(unset_options or [])
+        self.clear = clear
+        self._result = MountOverrides()
+
+    async def execute(self, session: AsyncClientSession) -> Storage:
+        site = await _find_site(self.site_name)
+        storage = await get_storage(site, self.name, self.category)
+        if storage is None:
+            suffix = f' (category={self.category})' if self.category else ''
+            raise ValueError(
+                f'Storage {self.name} does not exist on {self.site_name}{suffix}'
+            )
+        if storage.automount_map is None:
+            raise ValueError(
+                f'Storage {self.name} on {self.site_name} has no automount '
+                f'map; mount option overrides apply to automount storages '
+                f'only (edit a static mount with `ng storage edit '
+                f'static-mount`)'
+            )
+        new = apply_mount_overrides(
+            storage.mount_overrides, replace=self.options,
+            add=self.add_options, remove=self.remove_options,
+            unset=self.unset_options, clear=self.clear,
+        )
+        self._result = new
+        if new != storage.mount_overrides:
+            # The storage's own ldap fingerprint covers mount_overrides.
+            storage.mount_overrides = new
+            await storage.save(session=session)
+        return storage
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            'site': self.site_name,
+            'name': self.name,
+            'category': self.category,
+            'mount_overrides': self._result.model_dump(),
         }
 
 

@@ -47,7 +47,7 @@ from ..puppet import (
 )
 from ..utils import removed_nones
 from .group import site_present_group_ids
-from .storage import list_automap_storages_grouped
+from .storage import MountOptionResolver, list_automap_storages_grouped
 from .user import effective_access_links
 
 logger = logging.getLogger(__name__)
@@ -83,12 +83,10 @@ def _puppet_zfs(storage: Storage) -> dict | bool:
     return False
 
 
-def _autofs_options(storage: Storage) -> str:
+def _autofs_options(options: list[str]) -> str:
     # v1 strips the fstype token and joins reverse-sorted (crud.py
-    # group_to_puppet).
-    return ','.join(
-        sorted(set(storage.mount_options) - {'fstype=nfs'}, reverse=True)
-    )
+    # group_to_puppet). `options` are the storage's effective mount options.
+    return ','.join(sorted(set(options) - {'fstype=nfs'}, reverse=True))
 
 
 def _access_names(links, name_by_id: dict) -> list[str]:
@@ -149,6 +147,10 @@ async def site_to_puppet_legacy(site: Site) -> PuppetAccountMap:
     # site, bucketed below. Depth-1 link fetch resolves
     # volume/automount_map/owner/group, which is all the blocks need.
     automap_storages = await list_automap_storages_grouped(site)
+    # Only the group blocks carry autofs options.
+    mount_options = await MountOptionResolver.load(
+        site, storages=automap_storages.get('group', []),
+    )
 
     home_by_owner: dict = {}
     for s in automap_storages.get('home', []):
@@ -368,7 +370,9 @@ async def site_to_puppet_legacy(site: Site) -> PuppetAccountMap:
                 'autofs': {
                     'nas': s.host,
                     'path': s.host_path,
-                    'options': _autofs_options(s),
+                    'options': _autofs_options(
+                        mount_options.for_storage(s)[0],
+                    ),
                 },
                 'zfs': _puppet_zfs(s),
                 'globus': s.globus,
