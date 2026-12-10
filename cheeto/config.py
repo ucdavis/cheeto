@@ -10,8 +10,10 @@
 from dataclasses import field
 import logging
 import pathlib
-from typing import List, Optional, Union, Mapping
+from typing import Annotated, List, Optional, Union, Mapping
 
+from marshmallow import fields as mf
+from marshmallow import validate as mv
 from marshmallow.exceptions import ValidationError
 from marshmallow_dataclass import dataclass
 
@@ -219,14 +221,18 @@ class DaemonConfig(BaseModel):
 @dataclass(frozen=True)
 class ApiCacheConfig(BaseModel):
     """In-process response cache of the REST API (cheeto/daemon/cache.py).
-    All values are seconds, except `max_entries`."""
+    All values are seconds, except `max_entries`. A value out of range
+    fails the config load; it must not reach the cache, where a
+    `max_entries` below 1 makes every cached route fail."""
     # How long a stored response is fresh (served with no database work).
-    ttl: int = 60
+    # 0: every stored response is stale at once (served, then refreshed).
+    ttl: Annotated[int, mf.Integer(validate=mv.Range(min=0))] = 60
     # How much longer it can still be served while one background refresh
     # runs. Past ttl + stale a request waits for a new response.
-    stale: int = 600
-    # LRU bound. One entry is one (path, query string).
-    max_entries: int = 4096
+    stale: Annotated[int, mf.Integer(validate=mv.Range(min=0))] = 600
+    # LRU bound. One entry is one (route, path parameters, declared query
+    # parameters).
+    max_entries: Annotated[int, mf.Integer(validate=mv.Range(min=1))] = 4096
 
 
 @require_kwargs

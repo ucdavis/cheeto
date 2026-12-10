@@ -30,6 +30,14 @@ from functools import cached_property
 from typing import Literal
 
 from fastapi import HTTPException, Request, Response, params
+# FastAPI internals, the same two that FastAPI reads the query string with.
+# The pin is `^0.115`; `TestCacheKey` in tests/test_api_cache.py fails if
+# an upgrade changes what they give.
+from fastapi._compat import is_sequence_field
+from fastapi.dependencies.utils import (
+    _get_flat_fields_from_params,
+    get_flat_dependant,
+)
 from fastapi.routing import APIRoute
 
 from .deps import authorize
@@ -57,6 +65,15 @@ class ResponseCache:
     def __init__(self, ttl: float = 60, stale: float = 600,
                  max_entries: int = 4096,
                  clock: Callable[[], float] = time.monotonic):
+        # The config schema refuses these values too (`ApiCacheConfig`).
+        # With max_entries < 1 the eviction loop would empty the dict and
+        # then fail on every store.
+        if max_entries < 1:
+            raise ValueError(f'max_entries must be at least 1: {max_entries}')
+        if ttl < 0 or stale < 0:
+            raise ValueError(
+                f'ttl and stale must not be negative: {ttl}, {stale}'
+            )
         self.ttl = ttl
         self.stale = stale
         self.max_entries = max_entries
@@ -192,13 +209,21 @@ class CachedRoute(APIRoute):
     """An `APIRoute` whose `GET` responses go through `app.state.cache`.
 
     Use it as `APIRouter(route_class=CachedRoute)`. The API key and its
-    scopes are checked on every request, before the lookup
-    (`deps.authorize`): a stored response is never an answer to a request
-    the route would refuse. A request with `Cache-Control: no-cache`
+    scopes are checked on every request, with the cache on or off and
+    before the lookup (`deps.authorize`): a stored response is never an
+    answer to a request the route would refuse, and a route that declares
+    no scope refuses every request even if it has no `requires(...)`
+    dependency to run the check. A request with `Cache-Control: no-cache`
     computes a new response.
 
     The key is built from what the ROUTER matched: this route, its path
-    parameters, and the query parameters (`cache_key`). Never build it from
+    parameters, and the query parameters that the route declares
+    (`cache_key`). A parameter the route does not declare cannot change the
+    response, so it must not make a new entry: `?x=1`, `?x=2`, ... would
+    fill the cache with copies of one body. A handler that reads
+    `request.query_params` itself must declare what it reads.
+
+    Never build the key from
     `request.url`. Starlette rebuilds that from the client's `Host` header
     and the percent-decoded path and parses the result again, so a `?` or
     `#` in either one cuts `url.path` short: `GET /sites` with
@@ -210,7 +235,7 @@ class CachedRoute(APIRoute):
     `required_scopes` are the scopes of the route's `Security(...)`
     dependencies (`deps.requires`), the ones FastAPI hands to
     `require_api_key`. They are read here because the dependencies do not
-    run on a cache hit.
+    run on a cache hit, and because a route can have no such dependency.
 
     The wrapped handler can run in a task that outlives the request (the
     background refresh). That is safe here: FastAPI's handler opens its own
@@ -229,27 +254,55 @@ class CachedRoute(APIRoute):
             for scope in dependency.scopes
         )
 
+    @cached_property
+    def query_fields(self) -> tuple[tuple[str, bool], ...]:
+        """The query parameters this route declares, as (name, takes a
+        list), sorted. The name is the alias, which is what the client
+        sends. The parameters of the dependencies (`Depends(...)`, at any
+        depth) and the fields of a query-parameter model are included."""
+        flat = get_flat_dependant(self.dependant, skip_repeats=True)
+        fields = _get_flat_fields_from_params(flat.query_params)
+        return tuple(sorted(
+            {field.alias: is_sequence_field(field) for field in fields}.items()
+        ))
+
     def cache_key(self, request: Request) -> tuple:
         """The identity of the response to `request`, which this route
         matched. `self.path` is the route template with its prefix
         (`/sites/{site}/users`), unique per route; the scopes are there so
-        that an entry can never outlive a change of its route's scope."""
+        that an entry can never outlive a change of its route's scope.
+
+        Of the query string, only the declared parameters count, and each
+        with the value that FastAPI gives to the handler: every value, in
+        the order sent, for a list parameter, and the LAST value for any
+        other (`?site=a&site=b` is `site=b`). The order of two different
+        parameters does not matter."""
+        sent = request.query_params
+        query = tuple(
+            (name, tuple(sent.getlist(name)) if many else sent.get(name))
+            for name, many in self.query_fields
+            if name in sent
+        )
         return (
             self.path,
             self.required_scopes,
             tuple(sorted(request.path_params.items())),
-            tuple(sorted(request.query_params.multi_items())),
+            query,
         )
 
     def get_route_handler(self):
         handler = super().get_route_handler()
 
         async def cached_handler(request: Request) -> Response:
+            # Before anything else, and for every method. With the cache
+            # off this is the only check of a route that declares no
+            # `requires(...)`. `authorize` keeps its result on the request,
+            # so the dependency in `handler` does not look the key up again.
+            await authorize(request, self.required_scopes)
             cache = getattr(request.app.state, 'cache', None)
             if cache is None or request.method != 'GET':
                 return await handler(request)
 
-            await authorize(request, self.required_scopes)
             key = self.cache_key(request)
             force = 'no-cache' in request.headers.get('cache-control',
                                                       '').lower()

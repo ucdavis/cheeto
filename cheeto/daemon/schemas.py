@@ -202,7 +202,14 @@ class UserSlurmOut(BaseModel):
 class SiteUserSlurm(BaseModel):
     eligible: bool
     max_jobs: int | None = None
-    accounts: list[str] = Field(default_factory=list)
+    accounts: list[str] = Field(
+        default_factory=list,
+        description='The Slurm accounts the user reaches, as the Slurm '
+                    'sync defines them. Only an account with at least one '
+                    'association at the site is listed; an account '
+                    'without one is not in Slurm. When `eligible` is '
+                    'false, the list is what the user would get.',
+    )
 
 
 # ---------------------------------------------------------------------------

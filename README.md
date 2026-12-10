@@ -169,8 +169,11 @@ time. Use `api.cache` with it.
 
 #### API keys and scopes
 
-Every request must send a key in the `X-API-Key` header. A key holds a list
-of scopes, and each route needs one scope:
+Every request must send a key in the `X-API-Key` header. The exception, by
+design: the schema (`<prefix>/openapi.json`) and the two documentation pages
+(`<prefix>/docs`, `<prefix>/redoc`) need no key. They show the shape of the
+API and no data. A key holds a list of scopes, and each route needs one
+scope:
 
 | Scope | Routes |
 |---|---|
@@ -200,6 +203,10 @@ cheeto ng apikey revoke KEY_ID
   records it at most one time in 5 minutes for each key).
 - A missing or invalid key gets `401`. A valid key without the scope of the
   route gets `403`.
+- `scripts/query-api.sh` reads the key from `$CHEETO_API_KEY` and gives it
+  to curl on stdin. Do not put a key on a command line (`curl -H 'X-API-Key:
+  ...'`, or the `-k` option of the script): other local users can read the
+  arguments of a process with `ps`.
 - `api.api_key` in the config is an optional static key with every scope.
   It exists for the change from the single shared key; remove it when each
   client has its own key. Without it the API is NOT open: only
@@ -475,8 +482,10 @@ Operational notes:
 - One-off manual runs of any sync remain available via the CLI
   (`cheeto ng slurm sync`, `cheeto ng ldap sync-site`,
   `cheeto ng iam sync-all`, `cheeto ng hippo process`).
-- The API serves credential material (root keys); set `api.api_key`
-  and/or bind it to a management network.
+- The API serves credential material (root keys). Every route needs an API
+  key with the scope of the route (see "API keys and scopes"). Do not set
+  `api.allow_anonymous` in production. Bind the API to a management
+  network, or put it behind a reverse proxy that forwards only the prefix.
 
 ## Development
 

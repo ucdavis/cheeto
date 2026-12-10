@@ -115,15 +115,17 @@ async def group_site_slurm(at: GroupAtSite = Depends(resolved_group_site)):
             detail=f'group {at.group.name!r} has no Slurm account at site '
                    f'{at.site.name!r}',
         )
+    pairs = []
+    for a in info.associations:
+        # `fetch_links` leaves a link whose target was deleted as an
+        # unfetched `Link`, which has no `name`. Skip that row.
+        partition = getattr(a.partition, 'name', None)
+        qos = getattr(a.qos, 'name', None)
+        if partition is not None and qos is not None:
+            pairs.append(PartitionQOS(partition=partition, qos=qos))
     return GroupSlurmOut(
         account=account_out(info.account),
-        associations=sorted(
-            (
-                PartitionQOS(partition=a.partition.name, qos=a.qos.name)
-                for a in info.associations
-            ),
-            key=lambda pq: (pq.partition, pq.qos),
-        ),
+        associations=sorted(pairs, key=lambda pq: (pq.partition, pq.qos)),
     )
 
 

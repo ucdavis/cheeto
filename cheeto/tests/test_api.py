@@ -45,6 +45,7 @@ from ..models.user import SshKey, User
 from ..models.user_site_info import UserSiteInfo
 from ..puppet import PuppetAccountMap
 from ..queries.puppet_legacy import site_to_puppet_legacy
+from ..queries.slurm import list_partitions_at_site
 from .conftest import (
     MONGODB_PORT,
     access_links,
@@ -448,6 +449,43 @@ class TestUsers:
             'alice', 'bob',
         ]
 
+    async def test_list_status_filter_is_the_effective_status(self, api,
+                                                              seeded):
+        """With `site`, `status` is the per-site override if set, else the
+        global status: not the union of the two. `carol` is active globally
+        and disabled at the site; `erin` is the reverse."""
+        await _user('erin', 73006, seeded, status='disabled',
+                    site_status='active')
+        await _user('frank', 73007, seeded, status='disabled')
+        await _user('gina', 73008, seeded, status='disabled', at_site=False)
+
+        async def names(**params):
+            return [r['name'] for r in await _get(api, '/users', **params)]
+
+        # `pi` is active but has no UserSiteInfo at the site; `gina` is
+        # disabled and has none.
+        assert await names(site=SITE, status='active') == [
+            'alice', 'bob', 'dave', 'erin',
+        ]
+        assert await names(site=SITE, status='disabled') == [
+            'carol', 'frank',
+        ]
+        # A site alias gives the same answer.
+        assert await names(site='apis', status='disabled') == [
+            'carol', 'frank',
+        ]
+        # The filter agrees with the status that the site view reports.
+        site_users = await _get(api, f'/sites/{SITE}/users')
+        for status in ('active', 'disabled', 'inactive'):
+            assert await names(site=SITE, status=status) == sorted(
+                u['name'] for u in site_users if u['status'] == status
+            )
+        # Without `site`, the global status decides.
+        assert await names(status='active') == [
+            'alice', 'bob', 'carol', 'dave', 'pi',
+        ]
+        assert await names(status='disabled') == ['erin', 'frank', 'gina']
+
     async def test_site_override_and_effective_values(self, api):
         carol = await _get(api, f'/users/carol/sites/{SITE}')
         assert carol['status_override'] == 'disabled'
@@ -759,6 +797,209 @@ class TestSiteViews:
         assert {s['name'] for s in shares} == set(legacy.share)
 
 
+class TestDanglingLinks:
+    """A link whose target was deleted costs its own row, not the route."""
+
+    async def test_home_with_a_deleted_group(self, api):
+        personal = await Group.find_one(Group.name == 'alice',
+                                        with_children=True)
+        await personal.delete()
+        # The record is still there, with a `group` that resolves to nothing.
+        assert await Storage.find_one(Storage.name == 'alice') is not None
+
+        users = _by_name(await _get(api, f'/sites/{SITE}/users'))
+        assert set(users) == {'alice', 'bob', 'carol', 'dave'}
+        assert users['alice']['home'] is None
+        assert users['alice']['slurm']['accounts'] == ['lab', 'pub']
+
+    async def _add_dangling_associations(self, site):
+        """Four more associations at the site, each with one deleted
+        target: the partition, the QOS, the account, and the group of the
+        account. Two of them belong to the `lab` account."""
+        lab = await Group.find_one(Group.name == 'lab')
+        lab_acct = await SlurmAccount.find_one(SlurmAccount.group.id == lab.id)
+        hi = await SlurmPartition.find_one(SlurmPartition.name == 'hi')
+        lab_q = await SlurmQOS.find_one(SlurmQOS.name == 'lab-hi-qos')
+
+        gone_part = SlurmPartition(name='gone', site=site)
+        gone_qos = SlurmQOS(name='gone-qos', site=site)
+        gone_group = await _group('gonegrp', 73120, site)
+        orphan_acct = SlurmAccount(group=gone_group, site=site)
+        gone_acct = SlurmAccount(
+            group=await _group('noacct', 73121, site), site=site,
+        )
+        for doc in (gone_part, gone_qos, orphan_acct, gone_acct):
+            await doc.insert()
+        for account, partition, qos in (
+            (lab_acct, gone_part, lab_q),
+            (lab_acct, hi, gone_qos),
+            (orphan_acct, hi, lab_q),
+            (gone_acct, hi, lab_q),
+        ):
+            await SlurmAssociation(site=site, account=account,
+                                   partition=partition, qos=qos).insert()
+        for doc in (gone_part, gone_qos, gone_group, gone_acct):
+            await doc.delete()
+        assert await SlurmAssociation.find(
+            SlurmAssociation.site.id == site.id,
+        ).count() == 6
+
+    async def test_associations_with_deleted_targets(self, api, seeded):
+        await self._add_dangling_associations(seeded)
+        path = f'/sites/{SITE}/slurm/associations'
+        lab = {'account': 'lab', 'partition': 'hi', 'qos': 'lab-hi-qos'}
+        pub = {'account': 'pub', 'partition': 'low', 'qos': 'pub-low-qos'}
+        assert await _get(api, path) == [lab, pub]
+        assert await _get(api, path, group='lab') == [lab]
+        assert await _get(api, path, partition='hi') == [lab]
+        assert await _get(api, path, qos='lab-hi-qos') == [lab]
+
+    async def test_user_slurm_with_deleted_targets(self, api, seeded):
+        await self._add_dangling_associations(seeded)
+        alice = await _get(api, f'/users/alice/sites/{SITE}/slurm')
+        assert alice['accounts'] == [
+            {'account': 'lab', 'via': ['member'],
+             'associations': [{'partition': 'hi', 'qos': 'lab-hi-qos'}]},
+            {'account': 'pub', 'via': ['sticky'],
+             'associations': [{'partition': 'low', 'qos': 'pub-low-qos'}]},
+        ]
+        assert alice['default_account'] == 'pub'
+        # The bulk list does not read the association links at all.
+        users = _by_name(await _get(api, f'/sites/{SITE}/users'))
+        assert users['alice']['slurm']['accounts'] == ['lab', 'pub']
+
+    async def test_allocations_with_deleted_targets(self, api, seeded):
+        path = f'/sites/{SITE}/slurm/allocations'
+        by_group = await _get(api, path, group='lab')
+        by_partition = await _get(api, path, partition='hi')
+        assert by_group and by_partition
+        await self._add_dangling_associations(seeded)
+        assert await _get(api, path, group='lab') == by_group
+        assert await _get(api, path, partition='hi') == by_partition
+
+    async def test_partitions_of_a_group_with_deleted_targets(self, seeded):
+        """No route passes `group=`; `ng slurm` does."""
+        await self._add_dangling_associations(seeded)
+        lab = await Group.find_one(Group.name == 'lab')
+        partitions = await list_partitions_at_site(seeded, group=lab)
+        assert [p.name for p in partitions] == ['hi']
+
+    async def test_group_slurm_with_deleted_targets(self, api, seeded):
+        await self._add_dangling_associations(seeded)
+        slurm = await _get(api, f'/groups/lab/sites/{SITE}/slurm')
+        assert slurm['associations'] == [
+            {'partition': 'hi', 'qos': 'lab-hi-qos'},
+        ]
+
+    async def test_sticky_account_with_a_deleted_group(self, api, seeded):
+        """The account has an association, so only the group is missing."""
+        gone = await _group('gonesticky', 73122, seeded)
+        account = SlurmAccount(group=gone, site=seeded)
+        await account.insert()
+        await SlurmAssociation(
+            site=seeded, account=account,
+            partition=await SlurmPartition.find_one(
+                SlurmPartition.name == 'low'),
+            qos=await SlurmQOS.find_one(SlurmQOS.name == 'pub-low-qos'),
+        ).insert()
+        seeded.slurm.sticky = [*seeded.slurm.sticky, account.id]
+        await seeded.save()
+        await gone.delete()
+
+        dave = await _get(api, f'/users/dave/sites/{SITE}/slurm')
+        assert [a['account'] for a in dave['accounts']] == ['pub']
+        users = _by_name(await _get(api, f'/sites/{SITE}/users'))
+        assert users['dave']['slurm']['accounts'] == ['pub']
+        site = await _get(api, f'/sites/{SITE}')
+        assert site['sticky_slurm_accounts'] == ['pub']
+
+    async def test_legacy_export_with_a_deleted_account_group(
+        self, api, seeded, caplog,
+    ):
+        before = await _get(api, f'/puppet/accounts/{SITE}')
+        await self._add_dangling_associations(seeded)
+        with caplog.at_level('WARNING', logger='cheeto.queries.puppet_legacy'):
+            after = await _get(api, f'/puppet/accounts/{SITE}')
+        # The helper leaves one new group behind (`noacct`: only its
+        # account was deleted). Nothing else changes.
+        assert after['group'].pop('noacct')
+        assert after == before
+        assert any('deleted group' in r.getMessage() for r in caplog.records)
+
+
+class TestSlurmAccountNeedsAnAssociation:
+    """The Slurm sync creates an account through its associations. A
+    `SlurmAccount` without one is configured, but it is not in Slurm, so
+    the user views do not name it."""
+
+    async def _accounts(self, api, name):
+        """The account names of one user: the bulk list, the per-user
+        route, and the state the sync reconciles to."""
+        users = _by_name(await _get(api, f'/sites/{SITE}/users'))
+        view = await _get(api, f'/users/{name}/sites/{SITE}/slurm')
+        sync = await _get(api, f'/sites/{SITE}/slurm/user-associations')
+        return (
+            users[name]['slurm']['accounts'],
+            [a['account'] for a in view['accounts']],
+            sorted({a['account'] for a in sync['associations']
+                    if a['user'] == name}),
+        )
+
+    async def test_group_account(self, api, seeded):
+        alice = await User.find_one(User.name == 'alice')
+        empty = await _group('empty', 73110, seeded)
+        await _edge(alice, empty, seeded, 'member')
+        account = SlurmAccount(group=empty, site=seeded)
+        await account.insert()
+
+        # No association: all three sources leave the account out.
+        assert await self._accounts(api, 'alice') == (
+            ['lab', 'pub'], ['lab', 'pub'], ['lab', 'pub'],
+        )
+        # The configured layer still has it.
+        configured = await _get(api, f'/sites/{SITE}/slurm/accounts')
+        assert 'empty' in _by_name(configured)
+        groups = _by_name(await _get(api, f'/sites/{SITE}/groups'))
+        assert groups['empty']['slurm_account'] is True
+
+        await SlurmAssociation(
+            site=seeded, account=account,
+            partition=await SlurmPartition.find_one(
+                SlurmPartition.name == 'low'),
+            qos=await SlurmQOS.find_one(SlurmQOS.name == 'pub-low-qos'),
+        ).insert()
+        assert await self._accounts(api, 'alice') == (
+            ['empty', 'lab', 'pub'], ['empty', 'lab', 'pub'],
+            ['empty', 'lab', 'pub'],
+        )
+        # dave is not in the group.
+        assert await self._accounts(api, 'dave') == (
+            ['pub'], ['pub'], ['pub'],
+        )
+
+    async def test_sticky_account(self, api, seeded):
+        """A sticky account reaches every user, but only when it exists."""
+        account = SlurmAccount(
+            group=await _group('open', 73111, seeded), site=seeded,
+        )
+        await account.insert()
+        seeded.slurm.sticky = [*seeded.slurm.sticky, account.id]
+        await seeded.save()
+
+        assert await self._accounts(api, 'dave') == (
+            ['pub'], ['pub'], ['pub'],
+        )
+        await SlurmAssociation(
+            site=seeded, account=account,
+            partition=await SlurmPartition.find_one(
+                SlurmPartition.name == 'low'),
+            qos=await SlurmQOS.find_one(SlurmQOS.name == 'pub-low-qos'),
+        ).insert()
+        assert await self._accounts(api, 'dave') == (
+            ['open', 'pub'], ['open', 'pub'], ['open', 'pub'],
+        )
+
+
 class TestLegacyExport:
     """`/puppet/accounts/{site}`: the `all.yaml` of a site as JSON."""
 
@@ -873,6 +1114,23 @@ class TestQueryCost:
             f'/users/alice/sites/{SITE}/storage',
         ):
             assert await self._reads(api, path) <= 16, path
+
+    async def test_user_list_filters_have_a_fixed_query_count(self, api,
+                                                              seeded):
+        """The `status` and `access` filters of `GET /users` at a site read
+        the site in bulk: more users must not mean more queries."""
+        paths = (
+            f'/users?site={SITE}',
+            f'/users?site={SITE}&status=active',
+            f'/users?site={SITE}&status=disabled&access=slurm',
+        )
+        before = {p: await self._reads(api, p) for p in paths}
+        for i in range(25):
+            await _user(f'extra{i}', 74000 + i, seeded,
+                        site_status='disabled' if i % 2 else None)
+        after = {p: await self._reads(api, p) for p in paths}
+        assert after == before
+        assert max(before.values()) <= 16, before
 
     @pytest.mark.parametrize('model, fields', [
         (GroupMembership, ('user', 'site')),

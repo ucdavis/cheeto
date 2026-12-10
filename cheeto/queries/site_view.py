@@ -10,8 +10,11 @@ gather; the differences are deliberate:
 - Group roles are kept per group, all four kinds.
 - Slurm accounts follow the SYNC definition (`build_desired_slurm_state`):
   a `member` or `slurmer` role on a group that owns a SlurmAccount, a sticky
-  group that owns one, or one of the site's sticky accounts. The legacy
-  export does not count plain `member` edges.
+  group that owns one, or one of the site's sticky accounts. In each case
+  the account counts only if it has a SlurmAssociation at the site: the
+  sync creates an account through its associations, so an account without
+  one is not in Slurm. The legacy export does not count plain `member`
+  edges.
 - Storage is every Storage record (automount or static mount), not only the
   automount rows.
 - No filter on links goes through `fetch_links=True`: beanie places the
@@ -30,7 +33,7 @@ from ..models.base import link_target_id
 from ..models.group import SPECIAL_GROUP_CLASSES, Group
 from ..models.group_membership import GroupMembership
 from ..models.site import Site
-from ..models.slurm import SlurmAccount
+from ..models.slurm import SlurmAccount, SlurmAssociation
 from ..models.storage import Storage
 from ..models.user import User
 from ..models.user_site_info import UserSiteInfo
@@ -105,6 +108,19 @@ async def _site_users(
     return usis, {u.id: u for u in users}
 
 
+async def _associated_account_ids(site: Site) -> set[PydanticObjectId]:
+    """Ids of the SlurmAccounts that have a SlurmAssociation at `site`.
+    `build_desired_slurm_state` reads the same rows (`site.$id` filter) and
+    emits an account only through them. One find, no `$lookup`; the
+    projection returns only the `account` reference of each row."""
+    rows = SlurmAssociation.get_pymongo_collection().find(
+        {'site.$id': site.id}, projection={'account': 1, '_id': 0},
+    )
+    ids = {link_target_id(row.get('account')) async for row in rows}
+    ids.discard(None)
+    return ids
+
+
 async def site_users_view(site: Site) -> list[SiteUserView]:
     """Every user with a `UserSiteInfo` at `site`, sorted by name."""
     usis, user_by_id = await _site_users(site)
@@ -129,6 +145,11 @@ async def site_users_view(site: Site) -> list[SiteUserView]:
     accounts = await SlurmAccount.find(
         SlurmAccount.site.id == site.id,
     ).to_list()
+    if accounts:
+        # The sync creates an account only through its associations. An
+        # account without one is not in Slurm, so no user reaches it.
+        associated = await _associated_account_ids(site)
+        accounts = [a for a in accounts if a.id in associated]
     # An account is named by its owning group. That group normally carries a
     # GroupSiteInfo; resolve the strays so the names are complete.
     account_group_ids = {link_target_id(a.group) for a in accounts}
@@ -153,7 +174,10 @@ async def site_users_view(site: Site) -> list[SiteUserView]:
 
     home_by_owner: dict[PydanticObjectId, Storage] = {}
     for s in await list_site_storages(site, 'home'):
-        if s.owner is not None and s.volume is not None:
+        # A dangling owner, group or volume link is None after the hydrate.
+        # `storage_out` reads all three, so skip the record (as
+        # `storages_out` does).
+        if s.owner is not None and s.group is not None and s.volume is not None:
             home_by_owner.setdefault(s.owner.id, s)
 
     views: list[SiteUserView] = []

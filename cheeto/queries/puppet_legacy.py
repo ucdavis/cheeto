@@ -170,6 +170,18 @@ async def load_legacy_export_data(site: Site) -> LegacyExportData:
         fetch_links=True,
         nesting_depth=1,
     ).to_list()
+    # `fetch_links` leaves the link to a deleted group unfetched. The build
+    # names an account by its group, so such an account cannot be exported.
+    dangling = [a for a in slurm_accounts if not isinstance(a.group, Group)]
+    if dangling:
+        logger.warning(
+            '%d SlurmAccount(s) at %s have a deleted group; leaving them '
+            'out of the export: %s',
+            len(dangling), site.name, ', '.join(str(a.id) for a in dangling),
+        )
+        slurm_accounts = [
+            a for a in slurm_accounts if isinstance(a.group, Group)
+        ]
 
     # A sponsor need not be at the site. This is every sponsor edge, so it
     # can name more users than the build reads (the sponsor of a special

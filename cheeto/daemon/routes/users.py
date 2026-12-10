@@ -84,8 +84,11 @@ async def list_users(
     group: str | None = None,
 ):
     """Users that match every given filter. With `site`, the `status` and
-    `access` filters use the per-site overrides and `group` counts the
-    sticky groups."""
+    `access` filters use the effective values at that site (the per-site
+    override if set, else the global value), the same values that
+    `/sites/{site}/users` reports, and `group` counts the sticky groups.
+    Without `site`, they use the global values. The `status` and `access`
+    fields of each row are always the global values."""
     sitename = None
     if site is not None:
         resolved = await find_site(site)
@@ -152,7 +155,8 @@ async def user_site_groups(at: UserAtSite = Depends(resolved_user_site)):
 async def user_site_slurm(at: UserAtSite = Depends(resolved_user_site)):
     """The Slurm accounts the user reaches at the site and the
     (partition, qos) pairs of each. `eligible` says whether the Slurm sync
-    creates the associations."""
+    creates the associations. An account without an association is left
+    out: the sync does not create it, as in `/sites/{site}/users`."""
     names = await access_status_names()
     max_jobs = slurm_max_jobs(
         names.access_names(effective_access_links(at.user, at.usi)),
@@ -161,18 +165,23 @@ async def user_site_slurm(at: UserAtSite = Depends(resolved_user_site)):
 
     accounts: dict[str, UserSlurmAccount] = {}
     for row in await user_slurm_at_site(at.user, at.site):
+        if not row.slurm.associations:
+            continue
         account = accounts.get(row.group.name)
         if account is None:
+            pairs = []
+            for a in row.slurm.associations:
+                # `fetch_links` leaves a link whose target was deleted as
+                # an unfetched `Link`, which has no `name`. Skip that row.
+                partition = getattr(a.partition, 'name', None)
+                qos = getattr(a.qos, 'name', None)
+                if partition is not None and qos is not None:
+                    pairs.append(PartitionQOS(partition=partition, qos=qos))
             account = accounts[row.group.name] = UserSlurmAccount(
                 account=row.group.name,
                 via=[],
                 associations=sorted(
-                    (
-                        PartitionQOS(partition=a.partition.name,
-                                     qos=a.qos.name)
-                        for a in row.slurm.associations
-                    ),
-                    key=lambda pq: (pq.partition, pq.qos),
+                    pairs, key=lambda pq: (pq.partition, pq.qos),
                 ),
             )
         account.via.append(row.role)

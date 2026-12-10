@@ -56,7 +56,8 @@ def create_api(config: Config, client=None) -> FastAPI:
         api.state.client = client
     # Read by `deps.authorize`. `api_key` is the static key of the config
     # (every scope); issued keys are `ApiKey` documents. Without
-    # `allow_anonymous`, a request needs one or the other.
+    # `allow_anonymous`, a request needs one or the other. The schema and
+    # the documentation pages (the four URLs above) need no key.
     api.state.api_key = config.api.api_key if config.api else None
     api.state.allow_anonymous = (
         config.api.allow_anonymous if config.api else False

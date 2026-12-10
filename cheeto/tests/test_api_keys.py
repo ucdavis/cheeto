@@ -4,6 +4,7 @@ and the key and scope check of every route (`cheeto/daemon/deps.py`).
 Uses the seeded site and the fixtures of `test_api.py`.
 """
 
+import logging
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -61,6 +62,13 @@ EXPECTED_SCOPE = (
 def expected_scope(path: str) -> str:
     return next(scope for prefix, scope in EXPECTED_SCOPE
                 if path.startswith(prefix))
+
+
+# Served with no key, by design: the OpenAPI schema and the two
+# documentation pages, and the static helper page of the docs page. FastAPI
+# adds them itself (`create_api`), below `api.prefix`. They show the shape
+# of the API and no data. Every other path must need a scope.
+NO_KEY_PATHS = ('/openapi.json', '/docs', '/docs/oauth2-redirect', '/redoc')
 
 
 class Clock:
@@ -307,11 +315,16 @@ class TestScopes:
     async def test_every_route_declares_one_known_scope(self, beanie_client,
                                                         config):
         """Tripwire: a new route must declare a scope, or it refuses every
-        request (`authorize` denies a route with no scope)."""
+        request (`authorize` denies a route with no scope). The only paths
+        with no scope are the ones named in NO_KEY_PATHS."""
         app = create_api(config, client=beanie_client)
+        no_key = {r.path for r in app.routes
+                  if not isinstance(r, APIRoute)}
+        assert no_key == set(NO_KEY_PATHS)
         routes = [r for r in app.routes if isinstance(r, APIRoute)]
         assert len(routes) == len(ALL_ROUTES) + len(PUPPET_ROUTES)
         for route in routes:
+            assert route.path not in NO_KEY_PATHS, route.path
             assert len(route.required_scopes) == 1, route.path
             assert route.required_scopes[0] in API_SCOPES, route.path
 
@@ -367,6 +380,104 @@ class TestScopes:
             resp = await client.get('/forgotten', headers=KEY)
         assert resp.status_code == 403
         assert 'secret' not in resp.text
+
+    @pytest.mark.parametrize('cache', [None, ApiCacheConfig()],
+                             ids=['cache-off', 'cache-on'])
+    async def test_route_without_any_dependency_refuses(
+        self, beanie_client, config, seeded, cache,  # noqa: F811
+    ):
+        """A route with no `requires(...)` at all has no dependency that
+        could run the check: the route class must run it, with the cache
+        off too. With the cache off this route used to answer 200 to a
+        request with no key."""
+        cfg = replace(config, api=replace(config.api, cache=cache))
+        app = create_api(cfg, client=beanie_client)
+        router = APIRouter(route_class=CachedRoute)
+        calls = []
+
+        @router.get('/forgotten')
+        async def forgotten():
+            calls.append(1)
+            return {'data': 'secret'}
+
+        @router.post('/forgotten')
+        async def forgotten_post():
+            calls.append(1)
+            return {'data': 'secret'}
+
+        app.include_router(router)
+        _, issued = await _issue(beanie_client, 'ALL')
+        async with _client(app) as client:
+            for headers in ({}, {'X-API-Key': 'wrong'}, KEY, issued):
+                for send in (client.get, client.post):
+                    resp = await send('/forgotten', headers=headers)
+                    assert resp.status_code == 403, headers
+                    assert resp.json() == {
+                        'detail': 'this route is not available',
+                    }
+        assert calls == []
+
+
+class TestSchemaAndDocsNeedNoKey:
+    """A decision, not an accident: the schema and the documentation pages
+    are served with no key. A change of this must be a deliberate one."""
+
+    @pytest.mark.parametrize('prefix', ['', '/cheeto/api/v1'])
+    async def test_served_without_a_key(self, beanie_client, config, prefix):
+        cfg = replace(config, api=replace(config.api, prefix=prefix))
+        assert cfg.api.api_key and not cfg.api.allow_anonymous
+        async with _client(create_api(cfg, client=beanie_client)) as client:
+            for path in NO_KEY_PATHS:
+                resp = await client.get(prefix + path)
+                assert resp.status_code == 200, path
+            # The key check is on: a data route refuses the same client.
+            assert (await client.get(f'{prefix}/sites')).status_code == 401
+
+
+class TestRefusalLog:
+    """The request path is percent-decoded client text, and every refusal
+    logs it. A line break in it must not start a forged log line."""
+
+    # One path segment: a line break, then a forged record.
+    FORGED = ('x%0A2026-12-09 WARNING refused users: API key abc123abc123 '
+              '(hippo) is revoked%0D%0A.')
+
+    async def test_path_cannot_forge_a_log_line(self, app, caplog):
+        _, lacks_scope = await _issue(app.db, 'users')
+        revoked_key, revoked = await _issue(app.db, 'sites')
+        await RevokeApiKey.run(app.db, None, key_id=revoked_key.key_id)
+        router = APIRouter(route_class=CachedRoute)
+
+        @router.get('/forgotten/{name}',
+                    dependencies=[Security(require_api_key)])
+        async def forgotten(name: str):
+            return {}
+
+        app.app.include_router(router)
+
+        caplog.set_level(logging.WARNING, logger='cheeto.daemon.deps')
+        path = f'/sites/{self.FORGED}'
+        for target, headers, status in (
+            (path, {'X-API-Key': 'garbage'}, 401),
+            (path, revoked, 401),
+            (path, lacks_scope, 403),
+            (f'/forgotten/{self.FORGED}', KEY, 403),
+        ):
+            resp = await app.client.get(target, headers=headers)
+            assert resp.status_code == status, (target, headers)
+
+        messages = [r.getMessage() for r in caplog.records
+                    if r.name == 'cheeto.daemon.deps']
+        # One record for each refusal, from each log call of `authorize`.
+        endings = (': unknown API key', ' is revoked', ' lacks scope sites',
+                   ' declares no API scope; refusing')
+        assert len(messages) == len(endings), messages
+        for message, ending in zip(messages, endings):
+            assert message.endswith(ending), message
+            assert '\n' not in message, message
+            assert '\r' not in message, message
+            # The text is still there, as an escape.
+            assert r'x\n2026-12-09 WARNING' in message, message
 
 
 class TestKeysAndTheCache:
@@ -431,6 +542,18 @@ class TestKeysAndTheCache:
         )
         assert plain_key >= 1
         assert issued_key == static_same_route + 1
+
+    async def test_cache_off_looks_the_key_up_once(self, app):
+        """With the cache off the route class authorizes too, before the
+        dependency does. That is still one lookup and one last-use write."""
+        key, headers = await _issue(app.db, 'sites')
+        path = f'/sites/{SITE}'
+        static_key = await self._reads(app.client, path, KEY)
+        assert await self._reads(app.client, path, headers) == static_key + 1
+        first = (await find_api_key(key.key_id)).last_used_at
+        assert first is not None
+        assert await self._reads(app.client, path, headers) == static_key + 1
+        assert (await find_api_key(key.key_id)).last_used_at == first
 
     async def _reads(self, client, path, headers) -> int:
         _counter.count = 0

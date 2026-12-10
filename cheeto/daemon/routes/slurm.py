@@ -91,13 +91,20 @@ async def slurm_associations(
     partition: str | None = None,
     qos: str | None = None,
 ):
-    """The configured (account, partition, qos) rows."""
+    """The configured (account, partition, qos) rows. A row with a dangling
+    account, group, partition or QOS link is left out."""
     filters = await _filters(site, group, partition, qos)
-    rows = [
-        AssociationOut(account=a.account.group.name,
-                       partition=a.partition.name, qos=a.qos.name)
-        for a in await list_associations_at_site(site, **filters)
-    ]
+    rows = []
+    for a in await list_associations_at_site(site, **filters):
+        # `fetch_links` leaves a link whose target was deleted as an
+        # unfetched `Link`, which has no `group` and no `name`.
+        account = getattr(getattr(a.account, 'group', None), 'name', None)
+        partition_name = getattr(a.partition, 'name', None)
+        qos_name = getattr(a.qos, 'name', None)
+        if account is None or partition_name is None or qos_name is None:
+            continue
+        rows.append(AssociationOut(account=account, partition=partition_name,
+                                   qos=qos_name))
     return sorted(rows, key=lambda r: (r.account, r.partition, r.qos))
 
 

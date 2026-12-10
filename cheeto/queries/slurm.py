@@ -223,6 +223,10 @@ async def user_slurm_at_site(user: User, site: Site) -> list[UserGroupSlurm]:
             fetch_links=True,
             nesting_depth=1,
         ).to_list())
+    # `fetch_links` leaves the link to a deleted group unfetched. Only a
+    # sticky account can be in that state here (the others were found by a
+    # live group). It has no name to show, so leave it out.
+    accounts = [a for a in accounts if isinstance(a.group, Group)]
     if not accounts:
         return []
 
@@ -432,7 +436,9 @@ async def list_partitions_at_site(
     seen: dict[PydanticObjectId, SlurmPartition] = {}
     for a in assocs:
         # a.partition is a resolved SlurmPartition Document at nesting_depth=2.
-        seen[a.partition.id] = a.partition
+        # The link to a deleted partition stays unfetched: skip that row.
+        if isinstance(a.partition, SlurmPartition):
+            seen[a.partition.id] = a.partition
     return sorted(seen.values(), key=lambda p: p.name)
 
 
@@ -506,7 +512,9 @@ async def list_allocations_at_site(
         )
         if not assocs:
             return []
-        qos_ids = {a.qos.id for a in assocs}
+        # `link_target_id`, not `a.qos.id`: the link to a deleted QOS stays
+        # unfetched and has no `id`. Its id then matches no QOS below.
+        qos_ids = {link_target_id(a.qos) for a in assocs}
 
     qoses = await list_qos_at_site(site)
     if qos_ids is not None:

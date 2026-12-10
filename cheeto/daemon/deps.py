@@ -13,6 +13,11 @@ is accepted when its `X-API-Key` is
 A route that declares no scope refuses every request: forgetting the
 declaration must not open a route. Only `api.allow_anonymous: true` turns
 the check off.
+
+The exception, by design: the OpenAPI schema and the two documentation
+pages (`<prefix>/openapi.json`, `<prefix>/docs`, `<prefix>/redoc`) need no
+key. FastAPI serves them itself (`api.create_api`), outside these routers.
+They show the shape of the API and no data.
 """
 
 # FastAPI resolves the annotations of these functions through this module's
@@ -94,10 +99,16 @@ async def authorize(request: Request, scopes: Sequence[str]) -> None:
     (no valid key) or 403 (valid key, scope not held).
 
     Called by the `require_api_key` dependency, and by `cache.CachedRoute`
-    before it answers from the cache (the dependencies do not run on a
-    cache hit). The accepted scopes are kept on `request.state`, so the
+    on every request, with the cache on or off (the dependencies do not
+    run on a cache hit, and a route can have no such dependency). The
+    accepted scopes are kept on `request.state`, so the
     second call in one request does no work. Never logs the key itself;
     a key id is public.
+
+    The request path is client text, percent-decoded: it can hold a
+    newline and a forged log line. Log it with `%r`, never `%s`. The other
+    logged values are not client text: the key id and the name come from
+    the `ApiKey` document, the scopes from the route.
     """
     state = request.app.state
     if state.allow_anonymous:
@@ -106,7 +117,7 @@ async def authorize(request: Request, scopes: Sequence[str]) -> None:
     if getattr(request.state, 'authorized_scopes', None) == needed:
         return
     if not needed:
-        logger.error('route %s declares no API scope; refusing',
+        logger.error('route %r declares no API scope; refusing',
                      request.scope['path'])
         raise HTTPException(status_code=403,
                             detail='this route is not available')
@@ -126,17 +137,17 @@ async def authorize(request: Request, scopes: Sequence[str]) -> None:
         if key is None or not secrets.compare_digest(
             key.secret_hash, hash_api_secret(parsed[1]),
         ):
-            logger.warning('refused %s: unknown API key',
+            logger.warning('refused %r: unknown API key',
                            request.scope['path'])
             raise _unauthorized()
         key_state = key.state()
         if key_state != 'active':
-            logger.warning('refused %s: API key %s (%s) is %s',
+            logger.warning('refused %r: API key %s (%s) is %s',
                            request.scope['path'], key.key_id, key.name, key_state)
             raise _unauthorized()
         missing = [scope for scope in needed if not key.allows(scope)]
         if missing:
-            logger.warning('refused %s: API key %s (%s) lacks scope %s',
+            logger.warning('refused %r: API key %s (%s) lacks scope %s',
                            request.scope['path'], key.key_id, key.name,
                            ', '.join(missing))
             raise HTTPException(
