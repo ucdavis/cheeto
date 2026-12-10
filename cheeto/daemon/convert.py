@@ -6,6 +6,7 @@ resolved by the query layer); none of them queries."""
 from ..models.slurm import SlurmAccount, SlurmAllocation, SlurmQOS, SlurmTRES
 from ..models.storage import Storage, StorageVolume
 from ..queries.slurm import total_tres
+from ..queries.storage import MountOptionResolver
 from .schemas import (
     AllocationOut,
     QOSOut,
@@ -17,8 +18,10 @@ from .schemas import (
 )
 
 
-def storage_out(s: Storage) -> StorageOut:
-    """`s` comes from `list_site_storages` (links hydrated)."""
+def storage_out(s: Storage, mount_options: MountOptionResolver) -> StorageOut:
+    """`s` comes from `list_site_storages` (links hydrated). `mount_options`
+    was loaded with `s` (`MountOptionResolver.load`); it gives the effective
+    options: the site, map or static mount, host and storage tiers."""
     if s.automount_map is not None:
         mount_type, mount_source = 'automount', s.automount_map.name
     elif s.static_mount is not None:
@@ -44,15 +47,17 @@ def storage_out(s: Storage) -> StorageOut:
         mount_type=mount_type,
         mount_source=mount_source,
         mount_path=mount_path,
-        mount_options=list(s.mount_options),
+        mount_options=list(mount_options.for_storage(s)[0]),
         globus=s.globus,
     )
 
 
-def storages_out(storages) -> list[StorageOut]:
+def storages_out(
+    storages, mount_options: MountOptionResolver,
+) -> list[StorageOut]:
     """Skip a record with a dangling owner, group or volume link."""
     return [
-        storage_out(s) for s in storages
+        storage_out(s, mount_options) for s in storages
         if s.owner is not None and s.group is not None and s.volume is not None
     ]
 

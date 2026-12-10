@@ -15,7 +15,7 @@ from ...queries.slurm import (
     slurm_max_jobs,
     user_slurm_at_site,
 )
-from ...queries.storage import list_site_storages
+from ...queries.storage import MountOptionResolver, list_site_storages
 from ...queries.user import (
     effective_access_links,
     effective_status_link,
@@ -209,7 +209,11 @@ async def user_site_storage(at: UserAtSite = Depends(resolved_user_site)):
     via_groups = await list_site_storages(
         at.site, group_ids=[r.group.id for r in rows if r.is_member],
     )
+    via_groups = [s for s in via_groups if s.id not in owned_ids]
+    mount_options = await MountOptionResolver.load(
+        at.site, storages=[*owned, *via_groups],
+    )
     return UserStorageOut(
-        owned=storages_out(owned),
-        group=storages_out(s for s in via_groups if s.id not in owned_ids),
+        owned=storages_out(owned, mount_options),
+        group=storages_out(via_groups, mount_options),
     )

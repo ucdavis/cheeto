@@ -682,6 +682,30 @@ class TestStorage:
         assert (await api.get(f'{base}/storages?category=nope')
                 ).status_code == 422
 
+    async def test_mount_options_are_the_effective_options(self, api, seeded):
+        """Every route that returns a storage gives the resolved options:
+        the site tier counts, not only the automount map."""
+        async def options():
+            storages = _by_name(
+                await _get(api, f'/sites/{SITE}/storage/storages'))
+            users = _by_name(await _get(api, f'/sites/{SITE}/users'))
+            groups = _by_name(await _get(api, f'/sites/{SITE}/groups'))
+            owned = await _get(api, f'/users/alice/sites/{SITE}/storage')
+            of_group = await _get(api, f'/groups/lab/sites/{SITE}/storage')
+            return [
+                storages['labdata']['mount_options'],
+                users['alice']['home']['mount_options'],
+                groups['lab']['storages'][0]['mount_options'],
+                owned['owned'][0]['mount_options'],
+                owned['group'][0]['mount_options'],
+                of_group[0]['mount_options'],
+            ]
+
+        assert await options() == [['fstype=nfs', 'rw']] * 6
+        seeded.storage.mount_options = ['nconnect=4']
+        await seeded.save()
+        assert await options() == [['fstype=nfs', 'nconnect=4', 'rw']] * 6
+
     async def test_volumes_and_maps(self, api):
         base = f'/sites/{SITE}/storage'
         volumes = await _get(api, f'{base}/volumes')
@@ -1107,13 +1131,15 @@ class TestQueryCost:
         assert max(before.values()) <= 16, before
 
     async def test_per_user_routes_have_a_fixed_query_count(self, api):
-        for path in (
-            '/users/alice',
-            f'/users/alice/sites/{SITE}',
-            f'/users/alice/sites/{SITE}/groups',
-            f'/users/alice/sites/{SITE}/storage',
+        for path, limit in (
+            ('/users/alice', 16),
+            (f'/users/alice/sites/{SITE}', 16),
+            (f'/users/alice/sites/{SITE}/groups', 16),
+            # Two storage listings (owned, through groups), each with its
+            # link hydrate, and one StorageHost read for the mount options.
+            (f'/users/alice/sites/{SITE}/storage', 17),
         ):
-            assert await self._reads(api, path) <= 16, path
+            assert await self._reads(api, path) <= limit, path
 
     async def test_user_list_filters_have_a_fixed_query_count(self, api,
                                                               seeded):

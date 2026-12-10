@@ -606,7 +606,8 @@ class SyncSiteAutomounts(Operation):
 
     Incremental gate per Storage row, as in `SyncUserToLDAP` (volume- and
     map-derived changes dirty the rows via the StorageVolume/AutomountMap
-    propagation hooks).
+    propagation hooks; site- and host-tier mount option edits dirty them
+    from their operations).
     """
 
     op_name = 'sync_site_automounts'
@@ -632,7 +633,10 @@ class SyncSiteAutomounts(Operation):
         }
 
     async def execute(self, session: AsyncClientSession) -> dict[str, int]:
-        from ..queries.storage import list_automap_storages
+        from ..queries.storage import (
+            MountOptionResolver,
+            list_automap_storages,
+        )
 
         site = await Site.find_one(Site.name == self.sitename)
         if site is None:
@@ -643,7 +647,12 @@ class SyncSiteAutomounts(Operation):
             ('group', AUTO_GROUP, 'group_automounts'),
             ('share', AUTO_SHARE, 'share_automounts'),
         ):
-            for storage in await list_automap_storages(site, category):
+            storages = await list_automap_storages(site, category)
+            # Site and host tiers of the mount options (one host query).
+            mount_options = await MountOptionResolver.load(
+                site, storages=storages,
+            )
+            for storage in storages:
                 if storage.ldap.ignore:
                     self._counts['skipped_ignored'] += 1
                     continue
@@ -659,7 +668,9 @@ class SyncSiteAutomounts(Operation):
                     mapname=mapname,
                     host=storage.host,
                     path=storage.host_path,
-                    options=_render_mount_options(storage),
+                    options=_render_mount_options(
+                        mount_options.for_storage(storage)[0],
+                    ),
                 )
                 await Storage.find_one(Storage.id == storage.id).update(
                     Set({f'ldap.synced.{self.sitename}': watermark}),
@@ -672,12 +683,13 @@ class SyncSiteAutomounts(Operation):
         return {'sitename': self.sitename, **self._counts}
 
 
-def _render_mount_options(storage: Storage) -> str:
+def _render_mount_options(options: list[str]) -> str:
     """`-opt1,opt2` token expected by automountInformation, or '' when no
-    options are configured."""
-    if not storage.mount_options:
+    options are configured. `options` are a storage's effective mount
+    options (`queries/storage.py::effective_mount_options`)."""
+    if not options:
         return ''
-    return f'-{",".join(storage.mount_options)}'
+    return f'-{",".join(options)}'
 
 
 # ---------------------------------------------------------------------------

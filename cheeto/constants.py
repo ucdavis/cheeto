@@ -130,6 +130,12 @@ MOUNT_FSTYPES : Final = (
     'cvmfs',
 )
 
+# The fstypes that take the tiered NFS mount options (site / host tiers).
+NFS_MOUNT_FSTYPES : Final = (
+    'nfs',
+    'nfs4',
+)
+
 SLURM_QOS_VALID_FLAGS : Final = (
     'DenyOnLimit',
     'EnforceUsageThreshold',

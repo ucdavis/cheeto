@@ -24,6 +24,14 @@ needed to *read* a volume's host. Defaults resolve per field, most specific
 wins: `Storage.nfs_export` -> `StorageVolume.nfs_export` ->
 `StorageHost.nfs_export` -> `Site.storage.nfs_export`
 (`queries/storage.py::effective_nfs_export`).
+
+NFS mount options resolve the same way, per option key:
+`Site.storage.mount_options` -> `AutomountMap.options` /
+`StaticMount.options` -> `StorageHost.mount_overrides` ->
+`Storage.mount_overrides` (`queries/storage.py::effective_mount_options`).
+There is no `Storage.mount_options` property: the site and host tiers are
+not reachable from a storage's own links, so every reader goes through the
+resolver.
 """
 
 from __future__ import annotations
@@ -58,7 +66,10 @@ from .ldap_sync import (
     stable_fingerprint,
 )
 from .site import Site
-from .storage_defaults import NFSExportConfig  # noqa: F401 — re-export
+from .storage_defaults import (  # noqa: F401 — re-export
+    MountOverrides,
+    NFSExportConfig,
+)
 from .user import User
 
 if TYPE_CHECKING:
@@ -101,12 +112,6 @@ class StorageAllocation(BaseModel):
     comment: str = ''
 
 
-class MountOverrides(BaseModel):
-    options: list[str] = Field(default_factory=list)
-    add_options: list[str] = Field(default_factory=list)
-    remove_options: list[str] = Field(default_factory=list)
-
-
 class ZFSConfig(BaseModel):
     """Marker + future knobs for a real ZFS dataset. `dataset_name` is the
     zfs-side identifier (e.g. 'flash/export/home/maccamp'); '' means
@@ -131,8 +136,8 @@ class AutomountMap(BaseDocument):
 
     @after_event(Insert, Replace, Update, Delete)
     async def mark_storages_ldap_dirty(self) -> None:
-        # Storage.mount_options derives from this map's options; mark the
-        # dependent rows dirty directly. Update covers save()/save_changes();
+        # A storage's effective mount options derive from this map's
+        # options; mark the dependent rows dirty directly. Update covers save()/save_changes();
         # sessionless write — deferred past any active Operation
         # transaction (see ldap_sync docstring).
         map_id = self.id
@@ -427,10 +432,12 @@ class Storage(LDAPSyncable, BaseDocument, Expirable):
         self._check_mount_mechanism()
 
     def ldap_fingerprint(self) -> str:
-        # Own fields only: host/host_path/mount_options are properties over
-        # links that may be unfetched at save time (_require_fetched raises).
-        # Volume- and map-derived changes arrive via the propagation hooks
-        # on StorageVolume / AutomountMap instead.
+        # Own fields only: host/host_path are properties over links that
+        # may be unfetched at save time (_require_fetched raises). Volume-
+        # and map-derived changes arrive via the propagation hooks on
+        # StorageVolume / AutomountMap; site- and host-tier mount option
+        # edits are marked by their operations (touch_site_automounts /
+        # touch_host_automounts in operations/storage.py).
         return stable_fingerprint({
             'name': self.name,
             'category': self.category,
@@ -458,21 +465,6 @@ class Storage(LDAPSyncable, BaseDocument, Expirable):
         if self.subpath:
             return None
         return _require_fetched(self.volume, 'Storage.volume').quota
-
-    @property
-    def mount_options(self) -> list[str]:
-        if self.static_mount is not None:
-            sm = _require_fetched(self.static_mount, 'Storage.static_mount')
-            return list(sm.options)
-        if self.mount_overrides.options:
-            return list(self.mount_overrides.options)
-        if self.automount_map is None:
-            return []
-        m = _require_fetched(self.automount_map, 'Storage.automount_map')
-        base = set(m.options)
-        base -= set(self.mount_overrides.remove_options)
-        base |= set(self.mount_overrides.add_options)
-        return sorted(base)
 
     @property
     def mount_path(self) -> str:

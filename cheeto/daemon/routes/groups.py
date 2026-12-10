@@ -18,7 +18,7 @@ from ...queries.group import (
 )
 from ...queries.site import find_site
 from ...queries.slurm import group_slurm_at_site, slurm_account_at_site
-from ...queries.storage import list_site_storages
+from ...queries.storage import MountOptionResolver, list_site_storages
 from ..cache import CachedRoute
 from ..convert import account_out, storages_out
 from ..deps import requires, resolved_group, resolved_site
@@ -132,6 +132,7 @@ async def group_site_slurm(at: GroupAtSite = Depends(resolved_group_site)):
 @router.get('/{groupname}/sites/{site}/storage',
             response_model=list[StorageOut])
 async def group_site_storage(at: GroupAtSite = Depends(resolved_group_site)):
+    rows = await list_site_storages(at.site, group_id=at.group.id)
     return storages_out(
-        await list_site_storages(at.site, group_id=at.group.id),
+        rows, await MountOptionResolver.load(at.site, storages=rows),
     )

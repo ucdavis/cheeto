@@ -3,7 +3,8 @@
 Pure read functions used by the LDAP sync operations and the storage CLI.
 
 Depth guide: `nesting_depth=1` resolves `Storage.volume` and
-`Storage.automount_map` — enough for host/host_path/quota/mount_options and
+`Storage.automount_map` — enough for host/host_path/quota, the effective
+mount options of an automount storage (`effective_mount_options`) and
 automount mount_path (volume host/host_path are concrete, never resolved
 through `parent`). Static-mount `mount_path` additionally needs
 `static_mount.volume` fetched, i.e. `nesting_depth=2` — only `get_storage`
@@ -21,17 +22,21 @@ import asyncio
 from beanie import PydanticObjectId
 from beanie.operators import In
 
+from ..constants import NFS_MOUNT_FSTYPES
 from ..models.base import link_target_id
 from ..models.group import Group
 from ..models.host import StorageHost
 from ..models.site import Site, SiteStorageSettings
 from ..models.storage import (
     AutomountMap,
+    MountOverrides,
     NFSExportConfig,
     StaticMount,
     Storage,
     StorageVolume,
+    _require_fetched,
 )
+from ..models.storage_defaults import mount_option_key, remove_mount_options
 from ..models.user import User
 
 
@@ -175,6 +180,222 @@ def effective_nfs_export(
     return NFSExportConfig(export_options=options, export_ranges=ranges), levels
 
 
+# ---------------------------------------------------------------------------
+# NFS mount options
+# ---------------------------------------------------------------------------
+
+MOUNT_OPTION_LEVELS = ('site', 'map', 'static', 'host', 'storage')
+
+# (token, level) pairs: the working form of an option list while the tiers
+# are merged, so each surviving token keeps the tier that set it.
+_Pairs = list[tuple[str, str]]
+
+
+def _overlay(pairs: _Pairs, tokens: list[str], level: str) -> _Pairs:
+    keys = {mount_option_key(t) for t in tokens}
+    return (
+        [p for p in pairs if mount_option_key(p[0]) not in keys]
+        + [(t, level) for t in tokens]
+    )
+
+
+def _apply_overrides(
+    pairs: _Pairs, overrides: MountOverrides, level: str,
+) -> _Pairs:
+    if overrides.options:
+        return [(t, level) for t in overrides.options]
+    kept = set(remove_mount_options(
+        [t for t, _ in pairs], overrides.remove_options,
+    ))
+    return _overlay(
+        [p for p in pairs if p[0] in kept], overrides.add_options, level,
+    )
+
+
+def _finish(pairs: _Pairs, *, sort: bool) -> tuple[list[str], dict[str, str]]:
+    sources = dict(pairs)           # also drops exact duplicate tokens
+    options = sorted(sources) if sort else list(sources)
+    return options, sources
+
+
+def effective_static_mount_options(
+    smount: StaticMount,
+    *,
+    host: StorageHost | None,
+    site: Site | None,
+) -> tuple[list[str], dict[str, str]]:
+    """The options an fstab line for `smount` should carry, and the tier
+    each one came from.
+
+    NFS fstypes (`NFS_MOUNT_FSTYPES`) take the tiers, per option key:
+    `site.storage.mount_options` -> `smount.options` ->
+    `host.mount_overrides`. Any other fstype (cvmfs) carries its own
+    `options` only. `host` is the StorageHost of the mount's volume (None
+    for a raw-spec mount); `site` is the site the mount is on. The order is
+    the layer order, not sorted: fstab lines keep the order they were given.
+    """
+    if smount.fstype not in NFS_MOUNT_FSTYPES:
+        return _finish([(t, 'static') for t in smount.options], sort=False)
+    pairs: _Pairs = []
+    if site is not None:
+        pairs = _overlay(pairs, site.storage.mount_options, 'site')
+    pairs = _overlay(pairs, smount.options, 'static')
+    if host is not None:
+        pairs = _apply_overrides(pairs, host.mount_overrides, 'host')
+    return _finish(pairs, sort=False)
+
+
+def effective_mount_options(
+    storage: Storage,
+    *,
+    host: StorageHost | None,
+    site: Site | None,
+) -> tuple[list[str], dict[str, str]]:
+    """Resolve the mount options a client mounts `storage` with.
+
+    Per option KEY, most specific tier wins (`nconnect=8` on the host
+    replaces `nconnect=4` from the site), along
+    `site.storage.mount_options` -> `automount_map.options` ->
+    `host.mount_overrides` -> `storage.mount_overrides`. A tier's
+    non-empty `MountOverrides.options` replaces everything below it.
+
+    `site` is the STORAGE's site (the client side, where the map lives).
+    `host` is the StorageHost of the volume that serves the mount, keyed
+    `(volume.site, volume.host)` as in the export path; use
+    `MountOptionResolver` to look it up.
+
+    A static-mount storage carries its static mount's options
+    (`effective_static_mount_options`); storage overrides do not apply
+    there, because one fstab line covers many storages. No mount mechanism
+    resolves to `[]`.
+
+    Returns `(options, sources)`; `sources` maps each option to the tier it
+    came from (`MOUNT_OPTION_LEVELS`). Automount options are sorted, except
+    when the storage's own `options` replace the list (kept as written).
+    """
+    if storage.static_mount is not None:
+        smount = _require_fetched(storage.static_mount, 'Storage.static_mount')
+        return effective_static_mount_options(smount, host=host, site=site)
+    if storage.automount_map is None:
+        return [], {}
+    overrides = storage.mount_overrides
+    if overrides.options:
+        return _finish([(t, 'storage') for t in overrides.options], sort=False)
+    amap = _require_fetched(storage.automount_map, 'Storage.automount_map')
+    pairs: _Pairs = []
+    if site is not None:
+        pairs = _overlay(pairs, site.storage.mount_options, 'site')
+    pairs = _overlay(pairs, amap.options, 'map')
+    if host is not None:
+        pairs = _apply_overrides(pairs, host.mount_overrides, 'host')
+    pairs = _apply_overrides(pairs, overrides, 'storage')
+    return _finish(pairs, sort=True)
+
+
+def _mount_volume(storage: Storage) -> StorageVolume | None:
+    """The volume whose host serves the storage's mount: the static mount's
+    own volume (None for a raw-spec mount), else the storage's volume."""
+    if storage.static_mount is not None:
+        smount = _require_fetched(storage.static_mount, 'Storage.static_mount')
+        if smount.volume is None:
+            return None
+        return _require_fetched(smount.volume, 'StaticMount.volume')
+    return _require_fetched(storage.volume, 'Storage.volume')
+
+
+class MountOptionResolver:
+    """Resolve effective mount options for many rows at one site with one
+    StorageHost query. Build it with `load()`, passing every storage and
+    static mount it will be asked about, so the host table covers each
+    volume's site (a Storage may sit on another site than its volume)."""
+
+    def __init__(
+        self,
+        site: Site,
+        hosts: dict[tuple[PydanticObjectId, str], StorageHost],
+        site_ids: set,
+    ) -> None:
+        self.site = site
+        self._hosts = hosts
+        self._site_ids = site_ids
+
+    @classmethod
+    async def load(
+        cls, site: Site, *, storages=(), static_mounts=(),
+    ) -> 'MountOptionResolver':
+        volumes = [_mount_volume(s) for s in storages]
+        volumes += [
+            _require_fetched(sm.volume, 'StaticMount.volume')
+            for sm in static_mounts if sm.volume is not None
+        ]
+        site_ids = {site.id} | {
+            sid for v in volumes
+            if v is not None and (sid := link_target_id(v.site)) is not None
+        }
+        return cls(site, await storage_hosts_by_site(site_ids), site_ids)
+
+    def _host(self, volume: StorageVolume | None) -> StorageHost | None:
+        if volume is None:
+            return None
+        site_id = link_target_id(volume.site)
+        if site_id not in self._site_ids:
+            raise RuntimeError(
+                f'MountOptionResolver was not loaded with volume '
+                f'{volume.name!r}; pass its storage or static mount to load()'
+            )
+        return self._hosts.get((site_id, volume.host))
+
+    def for_storage(self, storage: Storage) -> tuple[list[str], dict[str, str]]:
+        return effective_mount_options(
+            storage, host=self._host(_mount_volume(storage)), site=self.site,
+        )
+
+    def for_static_mount(
+        self, smount: StaticMount,
+    ) -> tuple[list[str], dict[str, str]]:
+        volume = (
+            _require_fetched(smount.volume, 'StaticMount.volume')
+            if smount.volume is not None else None
+        )
+        return effective_static_mount_options(
+            smount, host=self._host(volume), site=self.site,
+        )
+
+
+# The storages a mount-option tier reaches in LDAP. Each call builds a fresh
+# find, so one can be counted and another updated (the LDAP dirty touches in
+# operations/storage.py).
+
+
+def site_automount_storages(site: Site):
+    """Find-builder: every automount storage at `site` (the reach of
+    `Site.storage.mount_options` in LDAP)."""
+    return Storage.find(
+        Storage.site.id == site.id,
+        Storage.automount_map != None,  # noqa: E711 — beanie operator quirk
+    )
+
+
+async def host_volume_ids(site: Site, hostname: str) -> list[PydanticObjectId]:
+    """Ids of the volumes on `hostname` at `site`."""
+    volumes = await StorageVolume.find(
+        StorageVolume.site.id == site.id,
+        StorageVolume.host == hostname,
+    ).to_list()
+    return [v.id for v in volumes]
+
+
+def volume_automount_storages(volume_ids: list[PydanticObjectId]):
+    """Find-builder: every automount storage backed by one of the volumes
+    (with `host_volume_ids`, the reach of `StorageHost.mount_overrides` in
+    LDAP). Keyed by volume, not by the storage's site: a Storage may sit on
+    another site than its volume."""
+    return Storage.find(
+        In(Storage.volume.id, volume_ids),
+        Storage.automount_map != None,  # noqa: E711 — beanie operator quirk
+    )
+
+
 def effective_zfs_path_template(
     category: str, *, host: StorageHost | None, site: Site | None,
 ) -> tuple[str | None, str]:
@@ -289,6 +510,7 @@ async def resolve_site_storage_settings(settings: SiteStorageSettings) -> dict:
             if settings.nfs_export is not None else None
         ),
         'zfs_path_templates': dict(settings.zfs_path_templates),
+        'mount_options': list(settings.mount_options),
     }
 
 
@@ -314,8 +536,8 @@ async def get_storage(
 async def _hydrate_storage_links(storages: list[Storage]) -> None:
     """Resolve every storage's Link fields with one batched query per field
     and assign the fetched docs back in place, so the derived properties
-    (host/host_path/quota/mount_path/mount_options) work without a deep
-    per-row fetch. `static_mount` is fetched with its own volume so static
+    (host/host_path/quota/mount_path) and the mount option resolver work
+    without a deep per-row fetch. `static_mount` is fetched with its own volume so static
     `mount_path` resolves. Fixed query count, independent of len(storages)."""
     if not storages:
         return

@@ -21,23 +21,29 @@ from ...operations import (
     CreateStorageHost,
     CreateStorageVolume,
     DeleteStorageHost,
+    EditAutomountMap,
+    EditStaticMount,
     EditStorageHost,
     EditStorageVolume,
     EditVolumeAllocation,
     RehomeUser,
     RemoveVolumeAllocation,
     SetStorageMount,
+    SetStorageMountOptions,
     SetVolumeStorageMounts,
 )
 from ...operations.base import UNSET
 from ...queries import find_group_by_name, find_site_by_name, find_user_by_name
 from ...yaml import print_yaml
 from ...queries.storage import (
+    MOUNT_OPTION_LEVELS,
+    MountOptionResolver,
     effective_nfs_export,
     find_automount_map,
     find_storage_host,
     find_volume,
     get_storage,
+    host_volume_ids,
     list_map_storages,
     list_site_automount_maps,
     list_site_static_mounts,
@@ -45,12 +51,16 @@ from ...queries.storage import (
     list_site_storages,
     list_site_volumes,
     mount_mechanism_label,
+    volume_automount_storages,
     volume_counts_by_host,
 )
 from . import parent
 from ._args import (
     group_args,
+    has_mount_option_args,
     has_storage_defaults_args,
+    mount_option_args,
+    mount_option_edits,
     site_args,
     storage_defaults_args,
     storage_defaults_kwargs,
@@ -68,13 +78,14 @@ parent('ng', 'storage', 'list',
 parent('ng', 'storage', 'show',
        help='Show a storage-related record in detail')
 parent('ng', 'storage', 'set',
-       help='Set mount mechanisms on storages')
+       help='Set mount mechanisms and mount options on storages')
 parent('ng', 'storage', 'add',
        help='Add sub-records (volume quota allocations)')
 parent('ng', 'storage', 'remove',
        help='Remove sub-records (volume quota allocations)')
 parent('ng', 'storage', 'edit',
-       help='Edit volumes, storage hosts, and volume quota allocations')
+       help='Edit volumes, storage hosts, automount maps, static mounts, '
+            'and volume quota allocations')
 parent('ng', 'storage', 'delete',
        help='Delete storage hosts')
 
@@ -197,8 +208,40 @@ def _(parser: ArgParser):
 # ---------------------------------------------------------------------------
 
 
-def _storage_to_dict(s: Storage) -> dict:
-    """Plain dict of a Storage's displayed fields for --yaml output."""
+def _mount_options(resolver: MountOptionResolver, storage: Storage):
+    """`(options, sources)` for a storage, or `(error text, {})` when a link
+    it needs is unfetched or dangling (the `_prop` convention)."""
+    try:
+        return resolver.for_storage(storage)
+    except (RuntimeError, ValueError, AttributeError) as e:
+        return f'ERROR: {e}', {}
+
+
+def _mount_source_lines(sources: dict[str, str]) -> str:
+    """`level: opt,opt` lines, one per tier that set an effective option."""
+    lines = []
+    for level in MOUNT_OPTION_LEVELS:
+        tokens = sorted(t for t, lv in sources.items() if lv == level)
+        if tokens:
+            lines.append(f'[dim]{level}:[/] {",".join(tokens)}')
+    return '\n'.join(lines)
+
+
+def _overrides_label(overrides) -> str:
+    """One-line form of a `MountOverrides` tier: `=a,b` for a full
+    replacement, else `+added -removed`; '' when the tier is empty."""
+    if overrides.options:
+        return '=' + ','.join(overrides.options)
+    return ' '.join(
+        [f'+{t}' for t in overrides.add_options]
+        + [f'-{t}' for t in overrides.remove_options]
+    )
+
+
+def _storage_to_dict(s: Storage, mount_options) -> dict:
+    """Plain dict of a Storage's displayed fields for --yaml output.
+    `mount_options` is the storage's effective option list (see
+    `_mount_options`)."""
     try:
         mount_path = s.mount_path or None
     except ValueError as e:
@@ -214,7 +257,7 @@ def _storage_to_dict(s: Storage) -> dict:
         'subpath': s.subpath or None,
         'mount_type': mount_mechanism_label(s),
         'mount_path': mount_path,
-        'mount_options': s.mount_options,
+        'mount_options': mount_options,
         'quota': s.quota,
     }
 
@@ -253,7 +296,11 @@ async def storage_list_storages(args: Namespace):
     )
 
     if args.yaml:
-        print_yaml([_storage_to_dict(s) for s in storages])
+        resolver = await MountOptionResolver.load(site, storages=storages)
+        print_yaml([
+            _storage_to_dict(s, _mount_options(resolver, s)[0])
+            for s in storages
+        ])
         return 0
 
     desc = []
@@ -489,13 +536,17 @@ def _volume_to_dict(
     return d
 
 
-def _static_mount_to_dict(sm: StaticMount) -> dict:
-    """Plain dict of a StaticMount for --yaml output."""
+def _static_mount_to_dict(
+    sm: StaticMount, effective_options: list[str] | None = None,
+) -> dict:
+    """Plain dict of a StaticMount for --yaml output. `options` are the
+    mount's own; `effective_options` (when given) include the site and host
+    tiers."""
     try:
         device = sm.device_spec
     except ValueError as e:
         device = f'ERROR: {e}'
-    return {
+    d = {
         'name': sm.name,
         'fstype': sm.fstype,
         'mount_path': sm.mount_path,
@@ -504,6 +555,9 @@ def _static_mount_to_dict(sm: StaticMount) -> dict:
         'spec': sm.spec or None,
         'options': list(sm.options),
     }
+    if effective_options is not None:
+        d['effective_options'] = list(effective_options)
+    return d
 
 
 def _automount_map_to_dict(amap, *, entries: list | None = None) -> dict:
@@ -519,7 +573,10 @@ def _automount_map_to_dict(amap, *, entries: list | None = None) -> dict:
     return d
 
 
-def _render_storage_panel(storage: Storage, *, effective=None) -> Panel:
+def _render_storage_panel(
+    storage: Storage, *, effective=None, mount=None,
+) -> Panel:
+    """`mount` is the storage's `(options, sources)` from `_mount_options`."""
     t = _kv_table()
     t.add_row('name', storage.name)
     t.add_row('category', storage.category)
@@ -528,10 +585,15 @@ def _render_storage_panel(storage: Storage, *, effective=None) -> Panel:
     t.add_row('mount type', mount_mechanism_label(storage))
     t.add_row('mount path', _prop(lambda: storage.mount_path) or '[dim](none)[/]')
 
-    opts = _prop(lambda: storage.mount_options)
-    if isinstance(opts, list):
-        opts = ','.join(opts) if opts else '[dim](none)[/]'
-    t.add_row('mount options', opts)
+    if mount is not None:
+        opts, sources = mount
+        if isinstance(opts, list):
+            opts = ','.join(opts) if opts else '[dim](none)[/]'
+        else:
+            opts = f'[red]{opts}[/]'
+        t.add_row('mount options', opts)
+        if sources:
+            t.add_row('option sources', _mount_source_lines(sources))
 
     if storage.subpath:
         t.add_row('subpath', storage.subpath)
@@ -581,12 +643,17 @@ async def storage_show_storage(args: Namespace):
         )
         return 1
     effective = await _effective_export(storage.volume, storage)
+    resolver = await MountOptionResolver.load(site, storages=[storage])
+    mount = _mount_options(resolver, storage)
     if args.yaml:
-        data = _storage_to_dict(storage)
+        data = _storage_to_dict(storage, mount[0])
+        data['mount_option_sources'] = dict(mount[1])
         data['effective_nfs_export'] = _effective_to_dict(effective)
         print_yaml(data)
         return 0
-    console.print(_render_storage_panel(storage, effective=effective))
+    console.print(_render_storage_panel(
+        storage, effective=effective, mount=mount,
+    ))
 
 
 @storage_show_storage.args()
@@ -643,6 +710,55 @@ def _(parser: ArgParser):
 
 
 # ---------------------------------------------------------------------------
+# `ng storage set mount-options`
+# ---------------------------------------------------------------------------
+
+
+@site_args.apply(required=True)
+@mount_option_args.apply(scope='storage', overrides=True)
+@commands.register('ng', 'storage', 'set', 'mount-options',
+                   help="Set an automount storage's own mount option "
+                        'overrides (over the site, map, and host options)')
+async def storage_set_mount_options(args: Namespace):
+    console = Console()
+    if not has_mount_option_args(args):
+        console.print('[red]Nothing to set; pass at least one option[/]')
+        return 1
+    edits = mount_option_edits(args)
+    try:
+        storage = await SetStorageMountOptions.run(
+            args.db, args.author,
+            site_name=args.site, name=args.name, category=args.category,
+            options=edits['replace'], add_options=edits['add'],
+            remove_options=edits['remove'], unset_options=edits['unset'],
+            clear=edits['clear'],
+        )
+    except ValueError as e:
+        console.print(f'[red]{e}[/]')
+        return 1
+    site = await find_site_by_name(args.site)
+    resolver = await MountOptionResolver.load(site, storages=[storage])
+    options = _mount_options(resolver, storage)[0]
+    if isinstance(options, list):
+        options = ','.join(options) or '[dim](none)[/]'
+    label = _overrides_label(storage.mount_overrides) or '[dim](none)[/]'
+    console.print(
+        f'Mount overrides for [green]{storage.name}[/] on {args.site}: '
+        f'{label}'
+    )
+    console.print(f'Effective mount options: {options}')
+
+
+@storage_set_mount_options.args()
+def _(parser: ArgParser):
+    parser.add_argument('name', help='Storage name')
+    parser.add_argument('--category', default=None,
+                        choices=list(STORAGE_CATEGORIES),
+                        help='Disambiguate when a name exists in multiple '
+                             'categories')
+
+
+# ---------------------------------------------------------------------------
 # `ng storage rehome`
 # ---------------------------------------------------------------------------
 
@@ -681,8 +797,10 @@ async def storage_rehome(args: Namespace):
         return 0
 
     default_volume = await StorageVolume.get(default_id)
+    resolver = await MountOptionResolver.load(site, storages=[storage])
     console.print(_render_storage_panel(
         storage, effective=await _effective_export(storage.volume, storage),
+        mount=_mount_options(resolver, storage),
     ))
     new_name = (f'{default_volume.name}/{args.user}'
                 if default_volume is not None else '[red](default dangling)[/]')
@@ -1067,19 +1185,24 @@ async def storage_list_static_mounts(args: Namespace):
         console.print(f'[red]Site {args.site} not found[/]')
         return 1
     mounts = await list_site_static_mounts(site)
+    # Effective options: the mount's own plus the site and host tiers.
+    resolver = await MountOptionResolver.load(site, static_mounts=mounts)
     if args.yaml:
-        print_yaml([_static_mount_to_dict(m) for m in mounts])
+        print_yaml([
+            _static_mount_to_dict(m, resolver.for_static_mount(m)[0])
+            for m in mounts
+        ])
         return 0
     table = Table(title=f'Static mounts on {args.site} (count={len(mounts)})')
     table.add_column('name', style='green', no_wrap=True)
     table.add_column('fstype', style='cyan')
     table.add_column('device', style='dim')
     table.add_column('mount_path', style='yellow')
-    table.add_column('options')
+    table.add_column('effective options')
     for m in mounts:
         table.add_row(
             m.name, m.fstype, m.device_spec, m.mount_path,
-            ','.join(m.options),
+            ','.join(resolver.for_static_mount(m)[0]),
         )
     console.print(table)
 
@@ -1163,6 +1286,7 @@ async def storage_show_automount_map(args: Namespace):
         console.print(f'[red]Automount map {args.name} not found on {args.site}[/]')
         return 1
     storages = await list_map_storages(amap)
+    resolver = await MountOptionResolver.load(site, storages=storages)
     if args.yaml:
         entries = []
         for s in storages:
@@ -1170,10 +1294,7 @@ async def storage_show_automount_map(args: Namespace):
                 device = f'{s.host}:{s.host_path}'
             except ValueError as e:
                 device = f'ERROR: {e}'
-            try:
-                options = list(s.mount_options)
-            except ValueError as e:
-                options = f'ERROR: {e}'
+            options = _mount_options(resolver, s)[0]
             entries.append({'entry': s.mount_name or s.name,
                             'device': device, 'options': options})
         print_yaml(_automount_map_to_dict(amap, entries=entries))
@@ -1190,15 +1311,99 @@ async def storage_show_automount_map(args: Namespace):
             device = f'{s.host}:{s.host_path}'
         except ValueError as e:
             device = f'[red]{e}[/]'
-        try:
-            options = ','.join(s.mount_options) or '—'
-        except ValueError as e:
-            options = f'[red]{e}[/]'
+        options = _mount_options(resolver, s)[0]
+        if isinstance(options, list):
+            options = ','.join(options) or '—'
+        else:
+            options = f'[red]{options}[/]'
         table.add_row(s.mount_name or s.name, device, options)
     console.print(table)
 
 
 @storage_show_automount_map.args()
+def _(parser: ArgParser):
+    parser.add_argument('name')
+
+
+# ---------------------------------------------------------------------------
+# `ng storage edit automount-map` / `edit static-mount`
+# ---------------------------------------------------------------------------
+
+
+@site_args.apply(required=True)
+@mount_option_args.apply(scope='map', clear=False)
+@commands.register('ng', 'storage', 'edit', 'automount-map',
+                   help="Edit an automount map's base mount options (the "
+                        'options every entry in the map starts from)')
+async def storage_edit_automount_map(args: Namespace):
+    console = Console()
+    if not has_mount_option_args(args):
+        console.print('[red]Nothing to edit; pass at least one option[/]')
+        return 1
+    edits = mount_option_edits(args)
+    site = await find_site_by_name(args.site)
+    before = await find_automount_map(site, args.name) if site else None
+    old = list(before.options) if before is not None else None
+    try:
+        amap = await EditAutomountMap.run(
+            args.db, args.author,
+            site_name=args.site, name=args.name,
+            options=edits['replace'], add_options=edits['add'],
+            remove_options=edits['remove'],
+        )
+    except ValueError as e:
+        console.print(f'[red]{e}[/]')
+        return 1
+    options = ','.join(amap.options) or '[dim](none)[/]'
+    if amap.options == old:
+        console.print(
+            f'Automount map [green]{amap.name}[/] on {args.site} already '
+            f'has options {options}; nothing changed'
+        )
+        return 0
+    n = await Storage.find(Storage.automount_map.id == amap.id).count()
+    console.print(
+        f'Edited automount map [green]{amap.name}[/] on {args.site}: '
+        f'options {options}'
+    )
+    console.print(
+        f'{n} automount entries marked; the change reaches LDAP at the '
+        f'next sync'
+    )
+
+
+@storage_edit_automount_map.args()
+def _(parser: ArgParser):
+    parser.add_argument('name')
+
+
+@site_args.apply(required=True)
+@mount_option_args.apply(scope='static mount', clear=False)
+@commands.register('ng', 'storage', 'edit', 'static-mount',
+                   help="Edit a static mount's own mount options")
+async def storage_edit_static_mount(args: Namespace):
+    console = Console()
+    if not has_mount_option_args(args):
+        console.print('[red]Nothing to edit; pass at least one option[/]')
+        return 1
+    edits = mount_option_edits(args)
+    try:
+        smount = await EditStaticMount.run(
+            args.db, args.author,
+            site_name=args.site, name=args.name,
+            options=edits['replace'], add_options=edits['add'],
+            remove_options=edits['remove'],
+        )
+    except ValueError as e:
+        console.print(f'[red]{e}[/]')
+        return 1
+    console.print(
+        f'Static mount [green]{smount.name}[/] on {args.site}: options '
+        f'{",".join(smount.options) or "[dim](none)[/]"}'
+    )
+
+
+@storage_edit_static_mount.args()
 def _(parser: ArgParser):
     parser.add_argument('name')
 
@@ -1283,6 +1488,10 @@ def _host_to_dict(host: StorageHost, *, n_volumes: int | None = None,
             else None
         ),
         'zfs_path_templates': dict(host.zfs_path_templates),
+        'mount_overrides': (
+            None if host.mount_overrides.is_empty()
+            else host.mount_overrides.model_dump()
+        ),
         'created_at': host.created_at,
         'updated_at': host.updated_at,
     }
@@ -1346,6 +1555,7 @@ async def storage_list_hosts(args: Namespace):
     table.add_column('export_options')
     table.add_column('export_ranges', style='dim')
     table.add_column('zfs templates', style='cyan')
+    table.add_column('mount overrides')
     table.add_column('volumes', justify='right')
     for h in hosts:
         export = h.nfs_export
@@ -1355,6 +1565,7 @@ async def storage_list_hosts(args: Namespace):
             ', '.join(export.export_ranges) if export and export.export_ranges
             else '—',
             _templates_lines(h.zfs_path_templates) or '—',
+            _overrides_label(h.mount_overrides) or '—',
             str(counts.get(h.hostname, 0)),
         )
     console.print(table)
@@ -1403,6 +1614,8 @@ async def storage_show_host(args: Namespace):
               else '[dim](none)[/]')
     t.add_row('zfs templates',
               _templates_lines(host.zfs_path_templates) or '[dim](none)[/]')
+    t.add_row('mount overrides',
+              _overrides_label(host.mount_overrides) or '[dim](none)[/]')
     t.add_row('effective export', _effective_export_lines(effective))
     t.add_row('volumes', str(n_volumes))
     t.add_row('created_at', str(host.created_at))
@@ -1420,19 +1633,28 @@ def _(parser: ArgParser):
 
 @site_args.apply(required=True)
 @storage_defaults_args.apply(scope='host')
+@mount_option_args.apply(prefix='mount-', scope='host', overrides=True,
+                         replace=False)
 @commands.register('ng', 'storage', 'edit', 'host',
                    help="Edit a storage host's defaults (export config, ZFS "
-                        'path templates)')
+                        'path templates) and the NFS mount option overrides '
+                        'of every mount from the host')
 async def storage_edit_host(args: Namespace):
     console = Console()
-    if not has_storage_defaults_args(args):
+    mount_edit = has_mount_option_args(args)
+    if not (has_storage_defaults_args(args) or mount_edit):
         console.print('[red]Nothing to edit; pass at least one option[/]')
         return 1
+    edits = mount_option_edits(args)
     try:
         host = await EditStorageHost.run(
             args.db, args.author,
             site_name=args.site, hostname=args.hostname,
             **storage_defaults_kwargs(args),
+            add_mount_options=edits['add'],
+            remove_mount_options=edits['remove'],
+            unset_mount_options=edits['unset'],
+            clear_mount_options=edits['clear'],
         )
     except ValueError as e:
         console.print(f'[red]{e}[/]')
@@ -1440,6 +1662,19 @@ async def storage_edit_host(args: Namespace):
     console.print(
         f'Edited storage host [green]{host.hostname}[/] on {args.site}'
     )
+    if mount_edit:
+        site = await find_site_by_name(args.site)
+        volume_ids = await host_volume_ids(site, host.hostname)
+        n = (
+            await volume_automount_storages(volume_ids).count()
+            if volume_ids else 0
+        )
+        label = _overrides_label(host.mount_overrides) or '[dim](none)[/]'
+        console.print(f'Host mount overrides: {label}')
+        console.print(
+            f'{n} automount entries from {host.hostname} take the host '
+            f'overrides; a change reaches LDAP at the next sync'
+        )
 
 
 @storage_edit_host.args()

@@ -69,7 +69,13 @@ class StorageOut(BaseModel):
         description='Name of the automount map or the static mount.',
     )
     mount_path: str | None = None
-    mount_options: list[str] = Field(default_factory=list)
+    mount_options: list[str] = Field(
+        default_factory=list,
+        description='The effective options a client mounts the storage '
+                    'with. The tiers are the site, the automount map or '
+                    'static mount, the storage host and the storage; for '
+                    'each option the most specific tier wins.',
+    )
     globus: bool = False
 
 

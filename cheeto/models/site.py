@@ -4,12 +4,12 @@ from typing import Annotated
 
 import pymongo
 from beanie import Insert, Replace, Save, SaveChanges, Update, before_event
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pymongo import IndexModel
 
 from ..constants import DATA_QUOTA_REGEX
 from .base import BaseDocument, DocRef
-from .storage_defaults import StorageDefaults
+from .storage_defaults import StorageDefaults, validate_mount_option_list
 
 
 class SiteSlurmSettings(BaseModel):
@@ -65,7 +65,13 @@ class SiteStorageSettings(StorageDefaults):
     export config volumes at the site inherit when neither they nor their
     `StorageHost` set one; `zfs_path_templates` derive `host_path` for
     standalone volumes per category (`/{host}/share/{name}`). v1 kept these
-    on the per-site `NFSSourceCollection` rows."""
+    on the per-site `NFSSourceCollection` rows.
+
+    `mount_options` is the site tier of the NFS mount options: the base
+    list every NFS mount at the site starts from. The mount mechanism
+    (`AutomountMap.options` / `StaticMount.options`), the `StorageHost` and
+    the `Storage` lay their own values over it per option key (see
+    `queries/storage.py::effective_mount_options`)."""
 
     default_home_volume: DocRef | None = None            # -> StorageVolume
     default_home_quota: Annotated[
@@ -73,6 +79,12 @@ class SiteStorageSettings(StorageDefaults):
     ] | None = None
     home_automount_map: DocRef | None = None             # -> AutomountMap
     home_static_mount: DocRef | None = None              # -> StaticMount
+    mount_options: list[str] = Field(default_factory=list)
+
+    @field_validator('mount_options')
+    @classmethod
+    def _validate_mount_options(cls, v: list[str]) -> list[str]:
+        return validate_mount_option_list(v)
 
     @model_validator(mode='after')
     def _one_mount_mechanism(self) -> 'SiteStorageSettings':

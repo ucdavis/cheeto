@@ -9,6 +9,7 @@ from ...constants import STORAGE_CATEGORIES
 from ...models.site import Site
 from ...queries.group import find_group_by_name
 from ...queries.storage import (
+    MountOptionResolver,
     list_site_automount_maps,
     list_site_storages,
     list_site_volumes,
@@ -47,9 +48,12 @@ async def storages(
             raise HTTPException(status_code=404,
                                 detail=f'unknown group {group!r}')
         group_id = found.id
-    return storages_out(await list_site_storages(
+    rows = await list_site_storages(
         site, category, owner_id=owner_id, group_id=group_id,
-    ))
+    )
+    return storages_out(
+        rows, await MountOptionResolver.load(site, storages=rows),
+    )
 
 
 @router.get('/volumes', response_model=list[VolumeOut])

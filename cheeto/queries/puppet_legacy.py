@@ -48,7 +48,7 @@ from ..puppet import (
 )
 from ..utils import removed_nones
 from .group import site_present_group_ids
-from .storage import list_automap_storages_grouped
+from .storage import MountOptionResolver, list_automap_storages_grouped
 from .user import effective_access_links
 
 logger = logging.getLogger(__name__)
@@ -84,12 +84,10 @@ def _puppet_zfs(storage: Storage) -> dict | bool:
     return False
 
 
-def _autofs_options(storage: Storage) -> str:
+def _autofs_options(options: list[str]) -> str:
     # v1 strips the fstype token and joins reverse-sorted (crud.py
-    # group_to_puppet).
-    return ','.join(
-        sorted(set(storage.mount_options) - {'fstype=nfs'}, reverse=True)
-    )
+    # group_to_puppet). `options` are the storage's effective mount options.
+    return ','.join(sorted(set(options) - {'fstype=nfs'}, reverse=True))
 
 
 def _access_names(links, name_by_id: dict) -> list[str]:
@@ -126,6 +124,10 @@ class LegacyExportData:
     groups: list[Group]
     # Automount-backed storages by category, with their links resolved.
     automap_storages: dict[str, list[Storage]]
+    # The site and host tiers of the mount options, loaded for the group
+    # storages (only the group blocks carry autofs options). `for_storage`
+    # does no I/O.
+    mount_options: MountOptionResolver
     # With `group` fetched.
     slurm_accounts: list[SlurmAccount]
     # id -> name for the sponsors that have no UserSiteInfo at the site.
@@ -164,6 +166,10 @@ async def load_legacy_export_data(site: Site) -> LegacyExportData:
     # the site, with volume/automount_map/owner/group resolved, which is
     # all the blocks need.
     automap_storages = await list_automap_storages_grouped(site)
+    # Only the group blocks carry autofs options. One StorageHost query.
+    mount_options = await MountOptionResolver.load(
+        site, storages=automap_storages.get('group', []),
+    )
 
     slurm_accounts = await SlurmAccount.find(
         SlurmAccount.site.id == site.id,
@@ -209,6 +215,7 @@ async def load_legacy_export_data(site: Site) -> LegacyExportData:
         edges=edges,
         groups=groups,
         automap_storages=automap_storages,
+        mount_options=mount_options,
         slurm_accounts=slurm_accounts,
         offsite_sponsor_names={u.id: u.name for u in offsite_sponsors},
         access_groups=await AccessGroup.find_all().to_list(),
@@ -252,6 +259,7 @@ def build_puppet_legacy(data: LegacyExportData, *,
     group_by_id = {g.id: g for g in candidate_groups}
 
     automap_storages = data.automap_storages
+    mount_options = data.mount_options
 
     home_by_owner: dict = {}
     for s in automap_storages.get('home', []):
@@ -463,7 +471,9 @@ def build_puppet_legacy(data: LegacyExportData, *,
                 'autofs': {
                     'nas': s.host,
                     'path': s.host_path,
-                    'options': _autofs_options(s),
+                    'options': _autofs_options(
+                        mount_options.for_storage(s)[0],
+                    ),
                 },
                 'zfs': _puppet_zfs(s),
                 'globus': s.globus,

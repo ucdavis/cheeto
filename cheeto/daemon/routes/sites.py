@@ -15,6 +15,7 @@ from ...queries.slurm import (
     resolve_slurm_account_label,
     resolve_slurm_account_labels,
 )
+from ...queries.storage import MountOptionResolver
 from ..cache import CachedRoute
 from ..convert import storage_out, storages_out
 from ..deps import requires, resolved_site
@@ -34,7 +35,8 @@ router = APIRouter(prefix='/sites', tags=['sites'],
                    route_class=CachedRoute)
 
 
-def _site_user_out(v: SiteUserView) -> SiteUserOut:
+def _site_user_out(v: SiteUserView,
+                   mount_options: MountOptionResolver) -> SiteUserOut:
     u = v.user
     return SiteUserOut(
         name=u.name, uid=u.uid, gid=u.gid, email=u.email,
@@ -53,16 +55,20 @@ def _site_user_out(v: SiteUserView) -> SiteUserOut:
             max_jobs=v.slurm_max_jobs,
             accounts=v.slurm_accounts,
         ),
-        home=storage_out(v.home) if v.home is not None else None,
+        home=(
+            storage_out(v.home, mount_options) if v.home is not None else None
+        ),
     )
 
 
-def _site_group_out(v: SiteGroupView) -> SiteGroupOut:
+def _site_group_out(v: SiteGroupView,
+                    mount_options: MountOptionResolver) -> SiteGroupOut:
     return SiteGroupOut(
         name=v.group.name, gid=v.group.gid, type=v.group.type,
         sticky=v.sticky, slurm_account=v.slurm_account,
         members=v.members, sponsors=v.sponsors, sudoers=v.sudoers,
-        slurmers=v.slurmers, storages=storages_out(v.storages),
+        slurmers=v.slurmers,
+        storages=storages_out(v.storages, mount_options),
     )
 
 
@@ -97,7 +103,12 @@ async def site_users(site: Site = Depends(resolved_site)):
     """Every user at the site, with the effective status and access, the
     groups and roles, the Slurm accounts and the home storage. The query
     count does not depend on the number of users."""
-    return [_site_user_out(v) for v in await site_users_view(site)]
+    views = await site_users_view(site)
+    # The site and host tiers of the mount options: one StorageHost query.
+    mount_options = await MountOptionResolver.load(
+        site, storages=[v.home for v in views if v.home is not None],
+    )
+    return [_site_user_out(v, mount_options) for v in views]
 
 
 @router.get('/{site}/groups', response_model=list[SiteGroupOut],
@@ -106,7 +117,8 @@ async def site_groups(site: Site = Depends(resolved_site),
                       personal: bool = False):
     """Every group present at the site, with its roster and storages.
     `personal=true` also returns the per-user groups."""
-    return [
-        _site_group_out(v)
-        for v in await site_groups_view(site, personal=personal)
-    ]
+    views = await site_groups_view(site, personal=personal)
+    mount_options = await MountOptionResolver.load(
+        site, storages=[s for v in views for s in v.storages],
+    )
+    return [_site_group_out(v, mount_options) for v in views]
