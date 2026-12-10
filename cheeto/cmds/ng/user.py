@@ -1101,10 +1101,14 @@ async def user_list(args: Namespace):
 def _(parser: ArgParser):
     parser.add_argument('--status', default=None,
                         help="Filter by user status shorthand "
-                             "(e.g. 'active', 'inactive')")
+                             "(e.g. 'active', 'inactive'). With --site, "
+                             "the effective status at that site (the "
+                             "per-site override if set, else the global "
+                             "status)")
     parser.add_argument('--access', default=None,
                         help="Filter by access shorthand "
-                             "(e.g. 'login-ssh', 'sudo')")
+                             "(e.g. 'login-ssh', 'sudo'). With --site, "
+                             "the effective access at that site")
     parser.add_argument('--type', default=None, choices=list(USER_TYPES),
                         help='Filter by user type')
     parser.add_argument('--site', '-s', default=None,
