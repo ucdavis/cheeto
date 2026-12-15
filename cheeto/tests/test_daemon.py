@@ -643,6 +643,288 @@ class TestCeleryEagerSmoke:
 
 
 # ---------------------------------------------------------------------------
+# Task status (the TaskStatus rows that run_op writes)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def status_rows(config, config_file, monkeypatch):
+    """The environment `run_op` needs, and the `task_status` collection it
+    writes to, through a sync client: `run_op` owns its event loop, so
+    these tests are not coroutines."""
+    from pymongo import MongoClient
+
+    monkeypatch.setenv('CHEETO_CONFIG', str(config_file))
+    monkeypatch.setenv('CHEETO_PROFILE', 'default')
+    daemon_config.cache_clear()
+    client = MongoClient(f'127.0.0.1:{MONGODB_PORT}')
+    rows = client[config.mongo.database]['task_status']
+    rows.delete_many({})
+    yield rows
+    rows.delete_many({})
+    client.close()
+    daemon_config.cache_clear()
+
+
+async def _ok_body(config, client, author, *args):
+    return {'done': list(args)}
+
+
+class TestTaskStatusWrites:
+
+    def test_success(self, status_rows):
+        from ..daemon import tasks
+
+        assert tasks.run_op('reap', _ok_body) == {'done': []}
+
+        (row,) = status_rows.find({})
+        assert (row['task'], row['sitename']) == ('reap', '')
+        assert row['state'] == 'success'
+        assert row['consecutive_failures'] == 0
+        assert row['error'] is None and row['error_type'] is None
+        assert row['started_at'] <= row['finished_at']
+        assert row['last_success_at'] == row['finished_at']
+        assert row['duration'] >= 0
+        # Not in a celery task: no worker and no task id.
+        assert row['worker'] is None and row['task_id'] is None
+        # The row is one that the model can read.
+        from ..models.task_status import TaskStatus
+        TaskStatus.model_validate({k: v for k, v in row.items()
+                                   if k != '_id'})
+
+    def test_per_site_task_has_one_row_for_each_site(self, status_rows):
+        from ..daemon import tasks
+
+        tasks.run_op('ldap_sync', _ok_body, 'farm')
+        tasks.run_op('ldap_sync', _ok_body, 'hive')
+        tasks.run_op('ldap_sync', _ok_body, 'farm')
+        tasks.run_op('slurm_sync', _ok_body, 'farm')
+
+        assert sorted((r['task'], r['sitename'])
+                      for r in status_rows.find({})) == [
+            ('ldap_sync', 'farm'), ('ldap_sync', 'hive'),
+            ('slurm_sync', 'farm'),
+        ]
+
+    def test_failure_is_recorded_and_raised(self, status_rows):
+        from ..daemon import tasks
+
+        async def body(config, client, author):
+            raise ValueError('boom ' + 'x' * 1000)
+
+        with pytest.raises(ValueError, match='boom'):
+            tasks.run_op('reap', body)
+        (row,) = status_rows.find({})
+        assert row['state'] == 'failure'
+        assert row['error_type'] == 'ValueError'
+        assert row['error'].startswith('boom xxx')
+        assert len(row['error']) == 500
+        assert row['consecutive_failures'] == 1
+        assert row['last_failure_at'] == row['finished_at']
+        assert 'last_success_at' not in row
+
+        with pytest.raises(ValueError):
+            tasks.run_op('reap', body)
+        (row,) = status_rows.find({})
+        assert row['consecutive_failures'] == 2
+        failed_at = row['last_failure_at']
+
+        # A success sets the count back and keeps the time of the failure.
+        tasks.run_op('reap', _ok_body)
+        (row,) = status_rows.find({})
+        assert row['state'] == 'success'
+        assert row['consecutive_failures'] == 0
+        assert row['error'] is None and row['error_type'] is None
+        assert row['last_failure_at'] == failed_at
+
+    def test_a_start_keeps_the_failure_count(self, status_rows):
+        """`running` replaces the state while a run is in progress. The
+        failure count is what `/status/tasks/<task>` judges, and the start
+        must not touch it."""
+        from ..daemon import tasks
+
+        seen = {}
+
+        async def failing(config, client, author):
+            raise RuntimeError('first run')
+
+        async def looks(config, client, author):
+            seen.update(status_rows.find_one({'task': 'reap'}))
+
+        with pytest.raises(RuntimeError):
+            tasks.run_op('reap', failing)
+        tasks.run_op('reap', looks)
+
+        assert seen['state'] == 'running'
+        assert seen['consecutive_failures'] == 1
+        assert seen['error_type'] == 'RuntimeError'
+
+    def test_failed_status_write_does_not_fail_the_task(self, status_rows,
+                                                        monkeypatch):
+        from types import SimpleNamespace
+
+        from ..daemon import tasks
+
+        def broken(*args, **kwargs):
+            raise RuntimeError('read-only database user')
+
+        # Only the name that the status writes use: `connect_beanie` needs
+        # the real class.
+        monkeypatch.setattr(
+            tasks, 'TaskStatus',
+            SimpleNamespace(get_pymongo_collection=broken),
+        )
+        assert tasks.run_op('reap', _ok_body) == {'done': []}
+
+        # And the error of the task is the one that is raised, not the
+        # error of the write.
+        async def body(config, client, author):
+            raise ValueError('the real error')
+
+        with pytest.raises(ValueError, match='the real error'):
+            tasks.run_op('reap', body)
+        assert status_rows.count_documents({}) == 0
+
+    def test_soft_time_limit_is_recorded(self, status_rows):
+        """celery raises SoftTimeLimitExceeded from a signal handler. While
+        the task waits for I/O, the exception leaves `asyncio.run`, and
+        the task body sees only a cancellation."""
+        import asyncio
+        import signal
+
+        from celery.exceptions import SoftTimeLimitExceeded
+
+        from ..daemon import tasks
+
+        def on_alarm(signum, frame):
+            raise SoftTimeLimitExceeded()
+
+        async def body(config, client, author):
+            signal.setitimer(signal.ITIMER_REAL, 0.1)
+            await asyncio.sleep(30)
+
+        old = signal.signal(signal.SIGALRM, on_alarm)
+        try:
+            with pytest.raises(SoftTimeLimitExceeded):
+                tasks.run_op('reap', body)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
+
+        (row,) = status_rows.find({})
+        assert row['state'] == 'failure'
+        assert row['error_type'] == 'CancelledError'
+        assert row['consecutive_failures'] == 1
+        assert row['duration'] < 10
+
+    def test_celery_task_records_its_worker_and_id(self, status_rows):
+        from ..daemon import tasks
+
+        old_eager = app.conf.task_always_eager
+        app.conf.task_always_eager = True
+        try:
+            result = tasks.reap.delay()
+            assert result.get() == []
+        finally:
+            app.conf.task_always_eager = old_eager
+
+        (row,) = status_rows.find({})
+        assert (row['task'], row['state']) == ('reap', 'success')
+        assert row['task_id'] == result.id
+        assert row['worker']
+
+    def test_each_wrapper_passes_its_own_task_name(self, monkeypatch):
+        """The first argument of `run_op` is the name of the status row.
+        A wrong one would report the runs of one task as another."""
+        from ..daemon import tasks
+        from ..daemon.schedule import TASK_SPECS
+
+        calls = []
+        monkeypatch.setattr(
+            tasks, 'run_op',
+            lambda task, coro_fn, *args: calls.append((task, coro_fn, args)),
+        )
+        for task, (name, per_site) in TASK_SPECS.items():
+            wrapper = getattr(tasks, task)
+            assert wrapper.name == name
+            wrapper(*(['farm'] if per_site else []))
+            recorded, coro_fn, args = calls[-1]
+            assert recorded == task
+            assert args == (('farm',) if per_site else ())
+        # Seven tasks, seven different bodies.
+        assert len({coro_fn for _, coro_fn, _ in calls}) == len(TASK_SPECS)
+
+
+class TestLdapSyncTaskFailsOnHiddenErrors:
+    """`SyncSiteLDAP` catches the errors of its prune and automount steps
+    and returns them. The task must still fail: that is the only alert for
+    a prune that went over `max_deletions`."""
+
+    CLEAN = {
+        'users': {'updated': 2}, 'groups': {'no_op': 1},
+        'automounts': {'home_automounts': 2}, 'pruned': {'users': []},
+    }
+
+    def test_clean_result_passes(self):
+        from ..daemon.tasks import _raise_if_ldap_sync_incomplete
+        _raise_if_ldap_sync_incomplete('farm', self.CLEAN)
+        _raise_if_ldap_sync_incomplete('farm', {**self.CLEAN, 'pruned': {}})
+
+    @pytest.mark.parametrize('change, message', [
+        ({'pruned': {'aborted': True,
+                     'would_delete': {'users': ['a', 'b'], 'groups': ['g']}}},
+         'the prune was aborted: it would delete 3 entries'),
+        ({'pruned': {'error': 'server down'}},
+         'the prune failed: server down'),
+        ({'automounts': {'error': 'no such map'}},
+         'the automount sync failed: no such map'),
+    ])
+    def test_hidden_error_raises(self, change, message):
+        from ..daemon.tasks import (
+            TaskIncomplete,
+            _raise_if_ldap_sync_incomplete,
+        )
+        with pytest.raises(TaskIncomplete, match=message) as excinfo:
+            _raise_if_ldap_sync_incomplete('farm', {**self.CLEAN, **change})
+        assert str(excinfo.value).startswith('ldap_sync farm: ')
+
+    async def test_task_body_raises_after_the_op_ran(self, config,
+                                                     monkeypatch):
+        from ..daemon import tasks
+
+        class FakeLDAP:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+        ran = []
+
+        async def fake_run(client, author, **kwargs):
+            ran.append(kwargs['sitename'])
+            return {**self.CLEAN,
+                    'pruned': {'aborted': True,
+                               'would_delete': {'users': ['a'] * 80}}}
+
+        from ..config import LDAPSyncTaskConfig
+        cfg = replace(config, daemon=replace(
+            config.daemon,
+            tasks=replace(config.daemon.tasks,
+                          ldap_sync=LDAPSyncTaskConfig()),
+        ))
+        monkeypatch.setattr(tasks, 'AsyncLDAPManager', FakeLDAP)
+        monkeypatch.setattr(tasks.SyncSiteLDAP, 'run', fake_run)
+        with pytest.raises(tasks.TaskIncomplete,
+                           match='would delete 80 entries'):
+            await tasks._ldap_sync(cfg, None, None, 'test-site')
+        assert ran == ['test-site']
+
+
+# ---------------------------------------------------------------------------
 # FastAPI service
 # ---------------------------------------------------------------------------
 

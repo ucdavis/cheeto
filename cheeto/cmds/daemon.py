@@ -144,7 +144,7 @@ def daemon_enqueue(args: Namespace):
 
 @daemon_enqueue.args()
 def _(parser: ArgParser):
-    from ..daemon.schedule import TASK_SPECS
+    from ..constants import TASK_SPECS
     parser.add_argument('task', choices=sorted(TASK_SPECS),
                         help='Task to enqueue')
     parser.add_argument('--site', action='append', default=None,

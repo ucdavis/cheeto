@@ -49,6 +49,7 @@ from .group_site_info import GroupSiteInfo
 from .history import History
 from .hippo import HippoEvent
 from .apikey import ApiKey
+from .task_status import TaskStatus
 
 # Rebuild models to resolve forward references (BackLink/Link with string
 # refs). Order matters: the storage classes must be rebuilt (and present in
@@ -100,4 +101,5 @@ ALL_MODELS = [
     History,
     HippoEvent,
     ApiKey,
+    TaskStatus,
 ]

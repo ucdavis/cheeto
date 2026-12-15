@@ -10,6 +10,7 @@ conftest.py.
 import json
 import threading
 from dataclasses import replace
+from datetime import datetime, timezone
 
 import httpx
 import pytest
@@ -41,6 +42,7 @@ from ..models.storage import (
     StorageVolume,
     ZFSConfig,
 )
+from ..models.task_status import TaskStatus
 from ..models.user import SshKey, User
 from ..models.user_site_info import UserSiteInfo
 from ..puppet import PuppetAccountMap
@@ -216,6 +218,13 @@ async def seeded(beanie_client, clean_db):
         volume=volume, subpath='refdata', automount_map=maps['share'],
     ).insert()
 
+    # One daemon task with a good last run, for `/status/tasks/reap`.
+    now = datetime.now(timezone.utc)
+    await TaskStatus(
+        task='reap', state='success', started_at=now, finished_at=now,
+        duration=0.5, last_success_at=now, worker='cheeto-hub@test',
+    ).insert()
+
     return await Site.find_one(Site.name == SITE)
 
 
@@ -278,15 +287,32 @@ ALL_ROUTES = (
     f'/sites/{SITE}/storage/automount-maps',
 )
 
+# Not in ALL_ROUTES: these routes are never cached and their bodies change
+# with the clock, and test_api_cache.py requires that each ALL_ROUTES path
+# is cached. Each URL answers 200 on the seeded data (it sends no limit).
+# The tests of what they return are in test_api_status.py.
+STATUS_ROUTES = (
+    '/status',
+    '/status/tasks',
+    '/status/tasks/reap',
+    '/status/hippo',
+    '/status/api-keys',
+    '/status/ldap',
+)
+
+# The routes that need no key (`routes/meta.py`).
+OPEN_ROUTES = ('/health', '/version')
+
 
 class TestApiContract:
 
     async def test_every_route_answers(self, api):
-        for path in ALL_ROUTES:
+        for path in ALL_ROUTES + STATUS_ROUTES + OPEN_ROUTES:
             await _get(api, path)
 
     async def test_every_route_is_listed(self, beanie_client, config):
-        """ALL_ROUTES stays complete: a new route must be added to it."""
+        """ALL_ROUTES, STATUS_ROUTES and OPEN_ROUTES stay complete: a new
+        route must be added to one of them."""
         app = create_api(config, client=beanie_client)
         templates = {
             r.path for r in app.routes
@@ -298,7 +324,8 @@ class TestApiContract:
             p.replace(SITE, '{site}').replace('alice', '{username}')
              .replace('/groups/lab', '/groups/{groupname}')
              .replace('lab-hi-qos', '{name}')
-            for p in ALL_ROUTES
+             .replace('/status/tasks/reap', '/status/tasks/{task}')
+            for p in ALL_ROUTES + STATUS_ROUTES + OPEN_ROUTES
         }
         assert templates == covered
 
@@ -309,7 +336,7 @@ class TestApiContract:
             assert methods <= {'GET', 'HEAD'}, route.path
 
     async def test_api_key_is_required(self, api):
-        for path in ALL_ROUTES:
+        for path in ALL_ROUTES + STATUS_ROUTES:
             resp = await api.get(path, headers={'X-API-Key': 'wrong'})
             assert resp.status_code == 401, path
 
@@ -363,7 +390,7 @@ class TestApiContract:
             assert '$y$hash' not in json.dumps(await _get(api, path)), path
 
     async def test_no_history_rows(self, api):
-        for path in ALL_ROUTES:
+        for path in ALL_ROUTES + STATUS_ROUTES + OPEN_ROUTES:
             await _get(api, path)
         assert await History.find_all().count() == 0
 

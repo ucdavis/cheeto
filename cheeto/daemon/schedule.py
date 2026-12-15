@@ -10,6 +10,8 @@
 from celery.schedules import crontab
 
 from ..config import Config
+# Defined in constants: the API reads it and must not import celery.
+from ..constants import TASK_SPECS
 
 
 def parse_schedule(value: int | float | str) -> float | crontab:
@@ -39,19 +41,6 @@ def _options(schedule: int | float | str, queue: str | None = None) -> dict:
         opts['expires'] = float(schedule)
     return opts
 
-
-# Task shorthand → (registered task name, takes a sitename arg). The
-# shorthands double as the `cheeto daemon enqueue` CLI vocabulary and match
-# the daemon.tasks config keys (with `hippo` spelled out).
-TASK_SPECS: dict[str, tuple[str, bool]] = {
-    'hippo_process': ('cheeto.hippo_process', False),
-    'iam_sync': ('cheeto.iam_sync', False),
-    'reap': ('cheeto.reap', False),
-    'ldap_sync': ('cheeto.ldap_sync', True),
-    'slurm_sync': ('cheeto.slurm_sync', True),
-    'sympa_export': ('cheeto.sympa_export', True),
-    'puppet_sync': ('cheeto.puppet_sync', True),
-}
 
 
 def _configured_sites(config: Config, task: str) -> list[str]:

@@ -94,7 +94,8 @@ ACCESS_TYPES : Final = (
 # REST API key scopes: one per resource group (cheeto/daemon/routes/). A
 # key holds a list of them, or API_SCOPE_ALL for every scope. `legacy` is
 # the one route that gives a whole site in the shape of the puppet.hpc
-# `all.yaml`; it goes away with that route.
+# `all.yaml`; it goes away with that route. `status` is the daemon and API
+# status (`/status`), for a monitoring system.
 API_SCOPES : Final = (
     'puppet',
     'sites',
@@ -103,12 +104,29 @@ API_SCOPES : Final = (
     'slurm',
     'storage',
     'legacy',
+    'status',
 )
 # A word, not '*': the value is typed on the command line, where '*' is a
 # shell glob.
 API_SCOPE_ALL : Final = 'ALL'
 # First part of every issued key: `cheeto_<key id>_<secret>`.
 API_KEY_PREFIX : Final = 'cheeto'
+
+# Daemon task shorthand → (registered celery task name, takes a sitename
+# arg). The shorthands are the `cheeto daemon enqueue` vocabulary, the
+# `task` of a `models.task_status.TaskStatus` row and the `{task}` of
+# `/status/tasks/{task}`. They match the daemon.tasks config keys (with
+# `hippo` and `sympa` spelled out). Here, not in `daemon/schedule.py`: that
+# module imports celery, and the API must not.
+TASK_SPECS : Final[dict[str, tuple[str, bool]]] = {
+    'hippo_process': ('cheeto.hippo_process', False),
+    'iam_sync': ('cheeto.iam_sync', False),
+    'reap': ('cheeto.reap', False),
+    'ldap_sync': ('cheeto.ldap_sync', True),
+    'slurm_sync': ('cheeto.slurm_sync', True),
+    'sympa_export': ('cheeto.sympa_export', True),
+    'puppet_sync': ('cheeto.puppet_sync', True),
+}
 
 
 EMAIL_REGEX = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'

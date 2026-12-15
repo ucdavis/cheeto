@@ -7157,6 +7157,13 @@ class TestDeleteSite:
         await oalloc.insert()
         await SlurmQOS(name='o-qos', site=other, group_limits=[oalloc]).insert()
 
+        # Task status rows hold the site name, not a link.
+        from cheeto.models.task_status import TaskStatus
+        await TaskStatus(task='ldap_sync', sitename='slsite').insert()
+        await TaskStatus(task='slurm_sync', sitename='slsite').insert()
+        await TaskStatus(task='ldap_sync', sitename='other_site').insert()
+        await TaskStatus(task='reap').insert()
+
         counts = await count_site_dependents(site)
         assert counts == {
             'user_site_info': 2,
@@ -7184,6 +7191,11 @@ class TestDeleteSite:
         assert result['site'] == 1
         assert result['user_site_info'] == 2
         assert result['slurm_allocations'] == 1
+        assert result['task_status'] == 2
+        assert sorted(
+            [(row.task, row.sitename)
+             for row in await TaskStatus.find_all().to_list()]
+        ) == [('ldap_sync', 'other_site'), ('reap', '')]
 
         # everything for slsite is gone
         assert await Site.find_one(Site.name == 'slsite') is None
@@ -8378,6 +8390,38 @@ class TestHippoEventProcessor:
         await processor._process_events([self._upstream()], object(), False)
         assert len(handler.calls) == 2
         assert (await self._record()).status == 'Complete'
+
+    async def test_every_failure_has_a_completion_time(
+        self, beanie_client, monkeypatch,
+    ):
+        """`/status/hippo` counts the failed events of a time window by
+        `completed_at`. Both ways to fail for good must set it: the tries
+        that ran out, and the action that has no handler."""
+        from ..config import HippoConfig
+        from ..operations.hippo import (
+            HippoEventProcessor,
+            HippoHandlerRegistry,
+        )
+        self._patch_postback(monkeypatch)
+
+        out_of_tries = self._processor(
+            beanie_client, _RecordingHippoHandler(fail_times=10), max_tries=1,
+        )
+        await out_of_tries._process_events([self._upstream(1)], object(),
+                                           False)
+
+        no_handler = HippoEventProcessor(
+            beanie_client,
+            HippoConfig(api_key='test', base_url='http://hippo.test',
+                        site_aliases={}, max_tries=3),
+            registry=HippoHandlerRegistry(),
+        )
+        await no_handler._process_events([self._upstream(2)], object(), False)
+
+        for hippo_id in (1, 2):
+            record = await HippoEvent.find_one(HippoEvent.hippo_id == hippo_id)
+            assert record.status == 'Failed', hippo_id
+            assert record.completed_at is not None, hippo_id
 
 
 class TestStorageMountManagement:

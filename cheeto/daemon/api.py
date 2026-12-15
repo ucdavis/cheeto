@@ -8,22 +8,26 @@
 # Date   : 10.06.2026
 
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, FastAPI
 
+from .. import __version__
 from ..config import Config
 from ..db import connect_beanie
 from .cache import ResponseCache
 from .deps import KeyTouches
-from .routes import groups, puppet, sites, slurm, storage, users
+from .routes import groups, meta, puppet, sites, slurm, status, storage, users
 
 
 def create_api(config: Config, client=None) -> FastAPI:
     """Build the cheeto REST API. Every route is a read (`GET`).
 
     Resources (`cheeto/daemon/routes/`): `/sites`, `/users`, `/groups`,
-    `/sites/{site}/slurm`, `/sites/{site}/storage`, and the `/puppet`
-    exports. The response models are in `cheeto/daemon/schemas.py`.
+    `/sites/{site}/slurm`, `/sites/{site}/storage`, the `/puppet` exports,
+    `/status` (the API and the daemon, for monitoring), and the two routes
+    with no key, `/health` and `/version`. The response models are in
+    `cheeto/daemon/schemas.py`.
 
     `client` injects an already-initialized beanie client (tests pass the
     session-loop client; httpx's ASGITransport does not run the lifespan).
@@ -44,7 +48,7 @@ def create_api(config: Config, client=None) -> FastAPI:
     # what a reverse proxy forwards for the prefix, and the page fails with
     # "Not Found /openapi.json".
     prefix = _router_prefix(config)
-    api = FastAPI(title='cheeto', lifespan=lifespan,
+    api = FastAPI(title='cheeto', version=__version__, lifespan=lifespan,
                   root_path=config.api.root_path if config.api else '',
                   openapi_url=f'{prefix}/openapi.json',
                   docs_url=f'{prefix}/docs',
@@ -57,7 +61,8 @@ def create_api(config: Config, client=None) -> FastAPI:
     # Read by `deps.authorize`. `api_key` is the static key of the config
     # (every scope); issued keys are `ApiKey` documents. Without
     # `allow_anonymous`, a request needs one or the other. The schema and
-    # the documentation pages (the four URLs above) need no key.
+    # the documentation pages (the four URLs above) need no key, and
+    # neither do `/health` and `/version` (`routes/meta.py`).
     api.state.api_key = config.api.api_key if config.api else None
     api.state.allow_anonymous = (
         config.api.allow_anonymous if config.api else False
@@ -72,11 +77,18 @@ def create_api(config: Config, client=None) -> FastAPI:
         if cache_config is not None else None
     )
 
+    # Read by `/status`: the start of this process.
+    api.state.started_at = datetime.now(timezone.utc)
+    # Read by `/health`: the shared database read.
+    api.state.health = meta.HealthProbe()
+
     # All routes live on one router so they can be mounted under a
     # configurable path prefix. Each resource router declares its own
-    # scope (`deps.requires`); there is no router-wide key check.
+    # scope (`deps.requires`); there is no router-wide key check. `meta`
+    # is the one router with no scope and no key.
     router = APIRouter()
-    for module in (puppet, sites, users, groups, slurm, storage):
+    for module in (meta, puppet, sites, users, groups, slurm, storage,
+                   status):
         router.include_router(module.router)
 
     api.include_router(router, prefix=prefix)

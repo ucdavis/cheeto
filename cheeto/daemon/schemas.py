@@ -354,3 +354,189 @@ class SiteGroupOut(GroupSummary, GroupRoster):
     sticky: bool = False
     slurm_account: bool = False
     storages: list[StorageOut] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Version, health and status
+# ---------------------------------------------------------------------------
+#
+# The datetimes of this section are aware, in UTC. A `*_seconds` value next
+# to a datetime is its age at the time of the response, so that a client
+# needs no clock of its own.
+
+
+class VersionOut(BaseModel):
+    name: str
+    version: str
+
+
+class HealthOut(BaseModel):
+    status: Literal['ok', 'unavailable'] = Field(
+        description='`ok` (HTTP 200): the API read from its database. '
+                    '`unavailable` (HTTP 503): the read failed or took '
+                    'too long.',
+    )
+
+
+class CheckOut(BaseModel):
+    """The result of a check route. The HTTP code says the same thing as
+    `status`: 200 for `ok`, 503 for `critical`. A limit that the request
+    does not send is not checked."""
+    status: Literal['ok', 'critical'] = 'ok'
+    problems: list[str] = Field(
+        default_factory=list,
+        description='One sentence for each limit that is exceeded.',
+    )
+
+
+class TaskStatusOut(BaseModel):
+    """The last run of one daemon task (at one site, for a per-site task)."""
+    task: str
+    site: str | None = None
+    state: Literal['running', 'success', 'failure'] = Field(
+        description='Of the last START. A run that was killed leaves '
+                    '`running` behind; `age_seconds` is the value to '
+                    'judge a task by.',
+    )
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    duration_seconds: float | None = Field(
+        default=None, description='Of the last finished run.',
+    )
+    last_success_at: datetime | None = None
+    age_seconds: float | None = Field(
+        default=None,
+        description='Time since `last_success_at`; null if the task never '
+                    'succeeded.',
+    )
+    last_failure_at: datetime | None = None
+    consecutive_failures: int = Field(
+        default=0,
+        description='Failed runs since the last success. 0: the last '
+                    'finished run succeeded.',
+    )
+    error_type: str | None = Field(
+        default=None,
+        description='Exception class of the last failure. The text of the '
+                    'error is in the worker log.',
+    )
+    worker: str | None = None
+
+
+class TaskCheckOut(CheckOut):
+    tasks: list[TaskStatusOut] = Field(default_factory=list)
+
+
+class HippoFailureOut(BaseModel):
+    hippo_id: int
+    action: str
+    site: str | None = None
+    n_tries: int = 0
+    completed_at: datetime | None = None
+
+
+class HippoQueueOut(BaseModel):
+    pending: int = Field(
+        description='Events that were fetched and are not complete: they '
+                    'are tried again on each run.',
+    )
+    oldest_pending_at: datetime | None = None
+    oldest_pending_seconds: float | None = None
+    failed: int = Field(
+        description='Events that failed for good in the last '
+                    '`failed_window` seconds.',
+    )
+    failed_window: int
+    failures: list[HippoFailureOut] = Field(
+        default_factory=list,
+        description='The most recent of those events (at most 20).',
+    )
+
+
+class HippoCheckOut(CheckOut, HippoQueueOut):
+    pass
+
+
+class ApiKeyExpiryOut(BaseModel):
+    key_id: str
+    name: str
+    expires_at: datetime
+    expired: bool
+    days_left: float = Field(description='Negative for an expired key.')
+
+
+class ApiKeySummaryOut(BaseModel):
+    active: int
+    expired: int = Field(description='Expired and not revoked.')
+    expiring: list[ApiKeyExpiryOut] = Field(
+        default_factory=list,
+        description='Keys that are not revoked and end in the next 30 days '
+                    '(or `min_days`, if that is more), expired keys '
+                    'included.',
+    )
+
+
+class ApiKeyCheckOut(CheckOut, ApiKeySummaryOut):
+    pass
+
+
+class LdapBacklogOut(BaseModel):
+    """Records that the next LDAP sync of the site has work for."""
+    site: str
+    users: int
+    groups: int
+    storages: int
+    oldest_modified_at: datetime | None = Field(
+        default=None,
+        description='Last change of the waiting record that changed the '
+                    'longest time ago.',
+    )
+    oldest_seconds: float | None = None
+
+
+class LdapCheckOut(CheckOut):
+    sites: list[LdapBacklogOut] = Field(default_factory=list)
+
+
+class ProcessOut(BaseModel):
+    version: str
+    python: str
+    started_at: datetime
+    uptime_seconds: float
+
+
+class DatabaseOut(BaseModel):
+    latency_ms: float = Field(description='Time of one small read.')
+    replica_set: str | None = None
+    primary: bool
+    server_version: str | None = None
+
+
+class CacheOut(BaseModel):
+    """The response cache of this API process. The counters start at 0
+    when the process starts."""
+    enabled: bool
+    ttl: float | None = None
+    stale: float | None = None
+    max_entries: int | None = None
+    entries: int = 0
+    in_flight: int = 0
+    hits: int = 0
+    stale_hits: int = Field(
+        default=0,
+        description='Responses served from an entry older than `ttl`, '
+                    'while a refresh ran.',
+    )
+    misses: int = 0
+    refresh_errors: int = 0
+
+
+class StatusOut(BaseModel):
+    """Overview of the API process and the daemon. No limit is checked
+    here; the check routes below `/status/` do that."""
+    process: ProcessOut
+    database: DatabaseOut
+    cache: CacheOut
+    api_keys: ApiKeySummaryOut
+    hippo: HippoQueueOut
+    tasks: list[TaskStatusOut] = Field(default_factory=list)

@@ -10,6 +10,7 @@ from ..models.group import SPECIAL_GROUP_CLASSES, Group, StatusGroup
 from ..models.base import link_target_id
 from ..models.site import Site
 from ..models.slurm import SlurmAccount, SlurmAllocation
+from ..models.task_status import TaskStatus
 from ..models.user import User
 from ..models.user_site_info import UserSiteInfo
 from .base import UNSET, Operation
@@ -723,6 +724,14 @@ class DeleteSite(Operation):
                 model.site.id == site.id, with_children=True,
             ).delete(session=session)
             deleted[label] = getattr(res, 'deleted_count', 0)
+
+        # Not in SITE_LINKED_MODELS: the rows hold the site NAME, not a
+        # link. A row that stays would make `/status/tasks/<task>` report
+        # a task of this site as late forever.
+        res = await TaskStatus.find(
+            TaskStatus.sitename == site.name,
+        ).delete(session=session)
+        deleted['task_status'] = getattr(res, 'deleted_count', 0)
 
         await site.delete(session=session)
         deleted['site'] = 1

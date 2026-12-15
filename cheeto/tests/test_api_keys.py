@@ -25,7 +25,12 @@ from ..config import ApiCacheConfig, ApiConfig
 from ..constants import API_KEY_PREFIX, API_SCOPES
 from ..daemon.api import create_api
 from ..daemon.cache import CachedRoute
-from ..daemon.deps import KEY_TOUCH_INTERVAL, require_api_key
+from ..daemon.deps import (
+    KEY_TOUCH_INTERVAL,
+    AuthorizedRoute,
+    StatusRoute,
+    require_api_key,
+)
 from ..models.apikey import ApiKey
 from ..models.history import History
 from ..models.site import Site
@@ -36,8 +41,10 @@ from ..queries import find_api_key, list_api_keys
 from .test_api import (  # noqa: F401
     ALL_ROUTES,
     KEY,
+    OPEN_ROUTES,
     PUPPET_ROUTES,
     SITE,
+    STATUS_ROUTES,
     _counter,
     _user,
     beanie_client,
@@ -53,6 +60,7 @@ EXPECTED_SCOPE = (
     (f'/sites/{SITE}/groups', 'groups'),
     ('/puppet/accounts/', 'legacy'),
     ('/puppet/', 'puppet'),
+    ('/status', 'status'),
     ('/users', 'users'),
     ('/groups', 'groups'),
     ('/sites', 'sites'),
@@ -64,11 +72,23 @@ def expected_scope(path: str) -> str:
                 if path.startswith(prefix))
 
 
-# Served with no key, by design: the OpenAPI schema and the two
-# documentation pages, and the static helper page of the docs page. FastAPI
-# adds them itself (`create_api`), below `api.prefix`. They show the shape
-# of the API and no data. Every other path must need a scope.
-NO_KEY_PATHS = ('/openapi.json', '/docs', '/docs/oauth2-redirect', '/redoc')
+# Served with no key, by design. Every other path must need a scope.
+# - The OpenAPI schema and the two documentation pages, and the static
+#   helper page of the docs page. FastAPI adds them itself (`create_api`),
+#   below `api.prefix`. They show the shape of the API and no data.
+# - OPEN_ROUTES (`routes/meta.py`): the health check and the version, for a
+#   monitoring check with no key. They show no data of a user, a group or a
+#   site.
+NO_KEY_PATHS = (
+    '/openapi.json', '/docs', '/docs/oauth2-redirect', '/redoc',
+) + OPEN_ROUTES
+
+# Every keyed URL of the API.
+KEYED_ROUTES = ALL_ROUTES + PUPPET_ROUTES + STATUS_ROUTES
+
+
+# The three route classes with a key check (`daemon/deps.py`).
+ROUTE_CLASSES = (AuthorizedRoute, CachedRoute, StatusRoute)
 
 
 class Clock:
@@ -279,7 +299,7 @@ class TestAuthentication:
                 ).status_code == 401
 
     async def test_static_config_key_has_every_scope(self, app):
-        for path in ALL_ROUTES + PUPPET_ROUTES:
+        for path in KEYED_ROUTES:
             assert (await app.client.get(path, headers=KEY)
                     ).status_code == 200, path
 
@@ -306,7 +326,7 @@ class TestAuthentication:
         cfg = replace(config, api=replace(config.api, api_key=None,
                                           allow_anonymous=True))
         async with _client(create_api(cfg, client=beanie_client)) as client:
-            for path in ALL_ROUTES + PUPPET_ROUTES:
+            for path in KEYED_ROUTES:
                 assert (await client.get(path)).status_code == 200, path
 
 
@@ -316,13 +336,20 @@ class TestScopes:
                                                         config):
         """Tripwire: a new route must declare a scope, or it refuses every
         request (`authorize` denies a route with no scope). The only paths
-        with no scope are the ones named in NO_KEY_PATHS."""
+        with no scope are the ones named in NO_KEY_PATHS.
+
+        The class is what counts: a route that is not an `AuthorizedRoute`
+        (a route on a plain `APIRouter()`) has no key check at all."""
         app = create_api(config, client=beanie_client)
         no_key = {r.path for r in app.routes
-                  if not isinstance(r, APIRoute)}
+                  if not isinstance(r, AuthorizedRoute)}
         assert no_key == set(NO_KEY_PATHS)
-        routes = [r for r in app.routes if isinstance(r, APIRoute)]
-        assert len(routes) == len(ALL_ROUTES) + len(PUPPET_ROUTES)
+        # Of those, the ones this code adds: exactly the meta routes.
+        assert {r.path for r in app.routes
+                if isinstance(r, APIRoute)
+                and not isinstance(r, AuthorizedRoute)} == set(OPEN_ROUTES)
+        routes = [r for r in app.routes if isinstance(r, AuthorizedRoute)]
+        assert len(routes) == len(KEYED_ROUTES)
         for route in routes:
             assert route.path not in NO_KEY_PATHS, route.path
             assert len(route.required_scopes) == 1, route.path
@@ -340,7 +367,7 @@ class TestScopes:
             for scope in API_SCOPES
         }
         seen = set()
-        for path in ALL_ROUTES + PUPPET_ROUTES:
+        for path in KEYED_ROUTES:
             scope = expected_scope(path)
             seen.add(scope)
             ok = await app.client.get(path, headers=only[scope])
@@ -354,7 +381,7 @@ class TestScopes:
 
     async def test_wildcard_key(self, app):
         _, headers = await _issue(app.db, 'ALL')
-        for path in ALL_ROUTES + PUPPET_ROUTES:
+        for path in KEYED_ROUTES:
             assert (await app.client.get(path, headers=headers)
                     ).status_code == 200, path
 
@@ -365,10 +392,11 @@ class TestScopes:
         resp = await app.client.get('/sites/nope/slurm/qos', headers=headers)
         assert resp.status_code == 403
 
+    @pytest.mark.parametrize('route_class', ROUTE_CLASSES)
     async def test_route_without_a_scope_refuses(self, beanie_client, config,
-                                                 seeded):  # noqa: F811
+                                                 seeded, route_class):  # noqa: F811
         app = create_api(config, client=beanie_client)
-        router = APIRouter(route_class=CachedRoute)
+        router = APIRouter(route_class=route_class)
 
         @router.get('/forgotten',
                     dependencies=[Security(require_api_key)])
@@ -381,10 +409,11 @@ class TestScopes:
         assert resp.status_code == 403
         assert 'secret' not in resp.text
 
+    @pytest.mark.parametrize('route_class', ROUTE_CLASSES)
     @pytest.mark.parametrize('cache', [None, ApiCacheConfig()],
                              ids=['cache-off', 'cache-on'])
     async def test_route_without_any_dependency_refuses(
-        self, beanie_client, config, seeded, cache,  # noqa: F811
+        self, beanie_client, config, seeded, cache, route_class,  # noqa: F811
     ):
         """A route with no `requires(...)` at all has no dependency that
         could run the check: the route class must run it, with the cache
@@ -392,7 +421,7 @@ class TestScopes:
         request with no key."""
         cfg = replace(config, api=replace(config.api, cache=cache))
         app = create_api(cfg, client=beanie_client)
-        router = APIRouter(route_class=CachedRoute)
+        router = APIRouter(route_class=route_class)
         calls = []
 
         @router.get('/forgotten')

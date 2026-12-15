@@ -153,6 +153,35 @@ class TestResponseCache:
         entry, state = await cache.get('k', produce)
         assert (entry.body, state) == (b'body-4', 'hit')
 
+    async def test_stats(self, cache, clock):
+        """Each `get` counts as one of hit, stale or miss; a refresh that
+        fails counts too. `/status` shows the numbers."""
+        assert cache.stats() == {
+            'hits': 0, 'stale': 0, 'misses': 0, 'refresh_errors': 0,
+            'entries': 0, 'in_flight': 0,
+        }
+        produce = Producer()
+        await cache.get('a', produce)               # miss
+        await cache.get('a', produce)               # hit
+        await cache.get('a', produce)               # hit
+        await cache.get('b', produce)               # miss
+        clock.advance(61)
+        produce.error = RuntimeError('database is down')
+        await cache.get('a', produce)               # stale, refresh fails
+        await cache.drain()
+        produce.error = None
+        produce.gate = asyncio.Event()
+        await cache.get('b', produce)               # stale, refresh waits
+        await asyncio.sleep(0)
+        assert cache.stats() == {
+            'hits': 2, 'stale': 2, 'misses': 2, 'refresh_errors': 1,
+            'entries': 2, 'in_flight': 1,
+        }
+        produce.gate.set()
+        await cache.drain()
+        assert cache.stats()['in_flight'] == 0
+        assert cache.stats()['refresh_errors'] == 1
+
     async def test_refresh_that_is_not_a_200_drops_the_entry(self, cache,
                                                             clock):
         """A 404 at refresh time means the old entry is wrong, not stale."""

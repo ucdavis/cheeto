@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from typing import Literal
 
-from fastapi import HTTPException, Request, Response, params
+from fastapi import HTTPException, Request, Response
 # FastAPI internals, the same two that FastAPI reads the query string with.
 # The pin is `^0.115`; `TestCacheKey` in tests/test_api_cache.py fails if
 # an upgrade changes what they give.
@@ -40,7 +40,7 @@ from fastapi.dependencies.utils import (
 )
 from fastapi.routing import APIRoute
 
-from .deps import authorize
+from .deps import AuthorizedRoute, authorize
 
 logger = logging.getLogger(__name__)
 
@@ -81,9 +81,24 @@ class ResponseCache:
         self._entries: OrderedDict[Hashable, CacheEntry] = OrderedDict()
         # Also the strong reference that keeps a background task alive.
         self._inflight: dict[Hashable, asyncio.Task] = {}
+        # Counters since the start of the process, for `stats`.
+        self._counts: dict[str, int] = {
+            'hits': 0, 'stale': 0, 'misses': 0, 'refresh_errors': 0,
+        }
 
     def __len__(self) -> int:
         return len(self._entries)
+
+    def stats(self) -> dict[str, int]:
+        """Counters since the start of the process, and the current sizes.
+        `hits`, `stale` and `misses` are the three results of `get`: one of
+        them counts for each request. `refresh_errors` are background
+        refreshes that failed (the old entry was kept)."""
+        return {
+            **self._counts,
+            'entries': len(self._entries),
+            'in_flight': len(self._inflight),
+        }
 
     def age(self, entry: CacheEntry) -> float:
         return self.clock() - entry.born
@@ -107,15 +122,18 @@ class ResponseCache:
             age = self.age(entry)
             if age < self.ttl:
                 self._entries.move_to_end(key)
+                self._counts['hits'] += 1
                 return entry, 'hit'
             if age < self.ttl + self.stale:
                 self._entries.move_to_end(key)
                 self._start(key, produce, background=True)
+                self._counts['stale'] += 1
                 return entry, 'stale'
             del self._entries[key]
 
         # shield: a client that disconnects must not cancel the computation
         # other requests wait on (and that fills the cache).
+        self._counts['misses'] += 1
         task = self._start(key, produce, background=False)
         return await asyncio.shield(task), 'miss'
 
@@ -146,6 +164,7 @@ class ResponseCache:
         except Exception:
             if background:
                 # stale-if-error: the old entry stays until ttl + stale.
+                self._counts['refresh_errors'] += 1
                 logger.warning('cache refresh failed for %r', key,
                                exc_info=True)
             raise
@@ -205,8 +224,9 @@ def _cached_response(request: Request, cache: ResponseCache,
     return Response(content=entry.body, headers=headers)
 
 
-class CachedRoute(APIRoute):
-    """An `APIRoute` whose `GET` responses go through `app.state.cache`.
+class CachedRoute(AuthorizedRoute):
+    """An `AuthorizedRoute` whose `GET` responses go through
+    `app.state.cache`.
 
     Use it as `APIRouter(route_class=CachedRoute)`. The API key and its
     scopes are checked on every request, with the cache on or off and
@@ -232,27 +252,14 @@ class CachedRoute(APIRoute):
     route read, or overwrite, the entry of another. With the route in the
     key, two routes cannot share an entry.
 
-    `required_scopes` are the scopes of the route's `Security(...)`
-    dependencies (`deps.requires`), the ones FastAPI hands to
-    `require_api_key`. They are read here because the dependencies do not
-    run on a cache hit, and because a route can have no such dependency.
+    `required_scopes` (from `AuthorizedRoute`) are read here because the
+    dependencies do not run on a cache hit.
 
     The wrapped handler can run in a task that outlives the request (the
     background refresh). That is safe here: FastAPI's handler opens its own
     exit stack, a GET reads no body, and no dependency of the API uses
     `yield`. Keep it that way, or compute such a route outside the cache.
     """
-
-    # A property, not an attribute set in __init__: APIRoute.__init__ calls
-    # get_route_handler() itself, before a subclass could set anything.
-    @cached_property
-    def required_scopes(self) -> tuple[str, ...]:
-        return tuple(
-            scope
-            for dependency in self.dependencies
-            if isinstance(dependency, params.Security)
-            for scope in dependency.scopes
-        )
 
     @cached_property
     def query_fields(self) -> tuple[tuple[str, bool], ...]:
@@ -291,7 +298,10 @@ class CachedRoute(APIRoute):
         )
 
     def get_route_handler(self):
-        handler = super().get_route_handler()
+        # The plain FastAPI handler, not the one of `AuthorizedRoute`:
+        # this class calls `authorize` itself, once, before the lookup,
+        # and what the cache computes is the route alone.
+        handler = APIRoute.get_route_handler(self)
 
         async def cached_handler(request: Request) -> Response:
             # Before anything else, and for every method. With the cache
