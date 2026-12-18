@@ -3853,6 +3853,118 @@ class TestFindUsersAccessSiteOverride:
         assert all(usr.name != 'gbl_x' for usr in users)
 
 
+class TestFindUsersStatusSiteOverride:
+    """`find_users(status=..., site=...)` filters on the effective status
+    at the site: the `UserSiteInfo.status` override if set, else the global
+    `User.status`. It is not the union of the two."""
+
+    SITE = 'stsite'
+
+    async def _seed(self):
+        site = Site(name=self.SITE, fqdn='st.test')
+        await site.insert()
+        other = Site(name='stother', fqdn='st2.test')
+        await other.insert()
+
+        async def user(name, uid, status, *, at=None, override=None):
+            u = User(
+                name=name, email=f'{name}@st.test', uid=uid, gid=uid,
+                fullname=name, home_directory=f'/home/{name}',
+                status=await status_link(status) if status else None,
+            )
+            await u.insert()
+            if at is not None:
+                await UserSiteInfo(
+                    user=u, site=at,
+                    status=await status_link(override) if override else None,
+                ).insert()
+            return u
+
+        # Global active, disabled at the site.
+        await user('st_over_dis', 903001, 'active',
+                   at=site, override='disabled')
+        # Global disabled, active at the site.
+        await user('st_over_act', 903002, 'disabled',
+                   at=site, override='active')
+        # No override: the global status decides.
+        await user('st_inh_act', 903003, 'active', at=site)
+        await user('st_inh_dis', 903004, 'disabled', at=site)
+        # No status at all, and no override.
+        await user('st_none', 903005, None, at=site)
+        # Not at the site. The override at the other site must not leak.
+        await user('st_absent', 903006, 'active')
+        await user('st_elsewhere', 903007, 'active',
+                   at=other, override='disabled')
+
+    async def _names(self, **filters):
+        from cheeto.queries import find_users
+        return [u.name for u in await find_users(**filters)]
+
+    async def test_override_replaces_the_global_status(self, beanie_client):
+        await self._seed()
+        assert await self._names(status='active', site=self.SITE) == [
+            'st_inh_act', 'st_over_act',
+        ]
+        assert await self._names(status='disabled', site=self.SITE) == [
+            'st_inh_dis', 'st_over_dis',
+        ]
+
+    async def test_user_matches_at_most_one_status_at_a_site(
+        self, beanie_client,
+    ):
+        from cheeto.constants import USER_STATUSES
+        await self._seed()
+        seen: list[str] = []
+        for status in USER_STATUSES:
+            seen += await self._names(status=status, site=self.SITE)
+        # `st_none` has no effective status and matches no status name.
+        assert sorted(seen) == [
+            'st_inh_act', 'st_inh_dis', 'st_over_act', 'st_over_dis',
+        ]
+
+    async def test_user_absent_from_the_site_never_matches(
+        self, beanie_client,
+    ):
+        await self._seed()
+        for status in ('active', 'disabled'):
+            names = await self._names(status=status, site=self.SITE)
+            assert 'st_absent' not in names
+            assert 'st_elsewhere' not in names
+        assert await self._names(status='disabled', site='stother') == [
+            'st_elsewhere',
+        ]
+        assert await self._names(status='active', site='stother') == []
+
+    async def test_status_without_site_is_the_global_status(
+        self, beanie_client,
+    ):
+        await self._seed()
+        assert await self._names(status='active') == [
+            'st_absent', 'st_elsewhere', 'st_inh_act', 'st_over_dis',
+        ]
+        assert await self._names(status='disabled') == [
+            'st_inh_dis', 'st_over_act',
+        ]
+
+    async def test_unknown_site_or_status_matches_nobody(self, beanie_client):
+        await self._seed()
+        assert await self._names(status='active', site='nonesuch') == []
+        assert await self._names(status='nonesuch', site=self.SITE) == []
+        assert await self._names(status='nonesuch') == []
+
+    async def test_site_scopes_the_status_filter_under_or(
+        self, beanie_client,
+    ):
+        """With a site, the status ids are a subset of the site population,
+        so OR does not pull in users of other sites that have the status
+        globally (`st_absent`, `st_elsewhere`)."""
+        await self._seed()
+        assert await self._names(
+            status='active', site=self.SITE, operator='OR',
+        ) == ['st_inh_act', 'st_inh_dis', 'st_none', 'st_over_act',
+              'st_over_dis']
+
+
 class TestSiteStickyValidation:
     """`SiteSlurmSettings.default_account` must appear in `sticky`."""
 
@@ -7045,6 +7157,13 @@ class TestDeleteSite:
         await oalloc.insert()
         await SlurmQOS(name='o-qos', site=other, group_limits=[oalloc]).insert()
 
+        # Task status rows hold the site name, not a link.
+        from cheeto.models.task_status import TaskStatus
+        await TaskStatus(task='ldap_sync', sitename='slsite').insert()
+        await TaskStatus(task='slurm_sync', sitename='slsite').insert()
+        await TaskStatus(task='ldap_sync', sitename='other_site').insert()
+        await TaskStatus(task='reap').insert()
+
         counts = await count_site_dependents(site)
         assert counts == {
             'user_site_info': 2,
@@ -7072,6 +7191,11 @@ class TestDeleteSite:
         assert result['site'] == 1
         assert result['user_site_info'] == 2
         assert result['slurm_allocations'] == 1
+        assert result['task_status'] == 2
+        assert sorted(
+            [(row.task, row.sitename)
+             for row in await TaskStatus.find_all().to_list()]
+        ) == [('ldap_sync', 'other_site'), ('reap', '')]
 
         # everything for slsite is gone
         assert await Site.find_one(Site.name == 'slsite') is None
@@ -8266,6 +8390,38 @@ class TestHippoEventProcessor:
         await processor._process_events([self._upstream()], object(), False)
         assert len(handler.calls) == 2
         assert (await self._record()).status == 'Complete'
+
+    async def test_every_failure_has_a_completion_time(
+        self, beanie_client, monkeypatch,
+    ):
+        """`/status/hippo` counts the failed events of a time window by
+        `completed_at`. Both ways to fail for good must set it: the tries
+        that ran out, and the action that has no handler."""
+        from ..config import HippoConfig
+        from ..operations.hippo import (
+            HippoEventProcessor,
+            HippoHandlerRegistry,
+        )
+        self._patch_postback(monkeypatch)
+
+        out_of_tries = self._processor(
+            beanie_client, _RecordingHippoHandler(fail_times=10), max_tries=1,
+        )
+        await out_of_tries._process_events([self._upstream(1)], object(),
+                                           False)
+
+        no_handler = HippoEventProcessor(
+            beanie_client,
+            HippoConfig(api_key='test', base_url='http://hippo.test',
+                        site_aliases={}, max_tries=3),
+            registry=HippoHandlerRegistry(),
+        )
+        await no_handler._process_events([self._upstream(2)], object(), False)
+
+        for hippo_id in (1, 2):
+            record = await HippoEvent.find_one(HippoEvent.hippo_id == hippo_id)
+            assert record.status == 'Failed', hippo_id
+            assert record.completed_at is not None, hippo_id
 
 
 class TestStorageMountManagement:

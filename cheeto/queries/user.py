@@ -76,6 +76,32 @@ async def effective_status_names_at_site(
     return out
 
 
+async def find_user_site_info(user: User, site: Site) -> UserSiteInfo | None:
+    """The `UserSiteInfo` for `(user, site)`; None when the user is not
+    present at the site."""
+    return await UserSiteInfo.find_one(
+        UserSiteInfo.user.id == user.id,
+        UserSiteInfo.site.id == site.id,
+    )
+
+
+async def list_user_site_infos(user: User) -> list[tuple[UserSiteInfo, Site]]:
+    """Every `(UserSiteInfo, Site)` of `user`, sorted by site name. Two
+    queries, no link fetch."""
+    usis = await UserSiteInfo.find(UserSiteInfo.user.id == user.id).to_list()
+    if not usis:
+        return []
+    sites = await Site.find(
+        In(Site.id, [link_target_id(usi.site) for usi in usis]),
+    ).to_list()
+    site_by_id = {s.id: s for s in sites}
+    rows = [
+        (usi, site) for usi in usis
+        if (site := site_by_id.get(link_target_id(usi.site))) is not None
+    ]
+    return sorted(rows, key=lambda row: row[1].name)
+
+
 async def list_user_ssh_keys(user: User) -> list[SshKey]:
     """Every SshKey belonging to `user`."""
     return await SshKey.find(SshKey.user.id == user.id).to_list()
@@ -165,24 +191,40 @@ async def find_user(
 async def _ids_with_status(
     status_name: str, sitename: str | None = None,
 ) -> set[PydanticObjectId]:
-    """Users whose global `User.status` resolves to `status_name`. When
-    `sitename` is supplied, additionally union in users whose
-    `UserSiteInfo.status` for that site matches (the per-site override
-    fires regardless of what the global status is)."""
-    sg = await StatusGroup.find_one(StatusGroup.status_name == status_name)
-    if sg is None:
+    """Users whose effective status at the scope is `status_name`.
+
+    Without `sitename`: matches users whose global `User.status` is the
+    status.
+
+    With `sitename`: applies override semantics. A user matches if either
+      (a) they have a `UserSiteInfo` at the site whose `status` is set
+          and is the status, OR
+      (b) they have a `UserSiteInfo` at the site with no `status`
+          AND their global `User.status` is the status.
+    Users without a `UserSiteInfo` at the site never match (they have
+    no presence there). So a user is in the result for at most one status
+    name per site, the one `effective_status_link` picks.
+
+    An unknown status name or site gives the empty set.
+    """
+    if sitename is None:
+        sg = await StatusGroup.find_one(
+            StatusGroup.status_name == status_name,
+        )
+        if sg is None:
+            return set()
+        users = await User.find(User.status.id == sg.id).to_list()
+        return {u.id for u in users}
+
+    site = await Site.find_one(Site.name == sitename)
+    if site is None:
         return set()
-    users = await User.find(User.status.id == sg.id).to_list()
-    ids = {u.id for u in users}
-    if sitename is not None:
-        site = await Site.find_one(Site.name == sitename)
-        if site is not None:
-            usis = await UserSiteInfo.find(
-                UserSiteInfo.site.id == site.id,
-                UserSiteInfo.status.id == sg.id,
-            ).to_list()
-            ids |= {usi.user.ref.id for usi in usis}
-    return ids
+    # Three queries for the whole site, and the same map that the Slurm
+    # sync reads (`build_desired_slurm_state`).
+    effective = await effective_status_names_at_site(site)
+    return {
+        user_id for user_id, name in effective.items() if name == status_name
+    }
 
 
 async def _ids_with_access(
@@ -290,9 +332,13 @@ async def find_users(
     ID sets, which under AND wipes the result and under OR leaves the
     remaining filters unaffected.
 
-    When `site` is also supplied, the status and access filters expand
-    to include users whose per-site `UserSiteInfo` overrides match, not
-    just users whose global `User.status` / `User.access` match.
+    When `site` is also supplied, the status and access filters use the
+    effective values at that site: the per-site `UserSiteInfo` override
+    if set, else the global `User.status` / `User.access`. They then match
+    only users who have a `UserSiteInfo` at the site, also under OR. A
+    user whose override differs from the global value matches on the
+    override and not on the global value. Without `site`, only the global
+    values count.
     """
     if operator not in ('AND', 'OR'):
         raise ValueError(f'operator must be AND or OR; got {operator!r}')

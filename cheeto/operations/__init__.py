@@ -6,6 +6,7 @@ from .base import (
     operation_catalog,
     operation_names,
 )
+from .apikey import CreateApiKey, RevokeApiKey
 from .email import SendUserEmail
 from .site import (
     AddSiteAlias,
