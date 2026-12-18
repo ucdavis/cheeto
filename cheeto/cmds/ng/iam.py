@@ -1,9 +1,11 @@
 """`cheeto ng iam` — sync UC Davis IAM data into beanie User records.
 
 Wraps the SyncUserIAM / SyncAllUsersIAM / ReapOffboardedUsers operations.
+`ng iam query` is the exception: a live, read-only IAM lookup that needs no
+User record.
 """
 
-from argparse import Namespace
+from argparse import ArgumentTypeError, Namespace
 from datetime import datetime, timezone
 
 from ponderosa import ArgParser
@@ -13,7 +15,12 @@ from rich.table import Table
 from .. import commands
 from ...constants import IAM_SYNCABLE_USER_TYPES
 from ...hippo import email_notifier
-from ...iam_async import AsyncIAMAPI
+from ...iam_async import (
+    AsyncIAMAPI,
+    IAMMissing,
+    IAMTransientError,
+    format_mothra_id,
+)
 from ...log import Console
 from ...models.user import User
 from ...operations import (
@@ -26,7 +33,12 @@ from ...queries import find_restorable_users, resolve_status_name
 from ...yaml import print_yaml
 from . import parent
 from ._args import user_args, yaml_args
-from ._iam_show import add_offboarding_rows, iam_offboarding
+from ._iam_show import (
+    add_offboarding_rows,
+    iam_offboarding,
+    iam_person_summary,
+    render_person_summary,
+)
 
 
 parent('ng', 'iam', help='UC Davis IAM sync operations (async/beanie)')
@@ -236,6 +248,77 @@ async def iam_show_cmd(args: Namespace):
 
     console.print(Panel(table, title=f'[bold]IAM:[/] [green]{user.name}[/]',
                         border_style='cyan', expand=False))
+
+
+# ---------------------------------------------------------------------------
+# `ng iam query` — live IAM lookup; the person need not be a cheeto user
+# ---------------------------------------------------------------------------
+
+
+# Lookup key (see IAM_LOOKUP_KEYS) -> (args attribute, label for messages).
+_QUERY_IDENTIFIERS = {
+    'username': ('user', 'username'),
+    'email': ('email', 'email'),
+    'iam_id': ('iam_id', 'IAM ID'),
+    'mothra_id': ('mothra_id', 'Mothra ID'),
+}
+
+
+def _mothra_id_arg(raw: str) -> str:
+    """argparse type for --mothra-id: zero-pads to the form IAM matches on."""
+    try:
+        return format_mothra_id(raw)
+    except ValueError as e:
+        raise ArgumentTypeError(str(e)) from e
+
+
+@yaml_args.apply()
+@commands.register('ng', 'iam', 'query',
+                   help='Query the IAM API for a person by username, email, '
+                        'IAM ID or Mothra ID (no cheeto user needed)')
+async def iam_query_cmd(args: Namespace):
+    console = Console()
+    key, value, label = next(
+        (key, getattr(args, attr), label)
+        for key, (attr, label) in _QUERY_IDENTIFIERS.items()
+        if getattr(args, attr) is not None
+    )
+
+    try:
+        async with AsyncIAMAPI(args.config.ucdiam) as iam_api:
+            bundle = await iam_api.find_user_bundle(key, value)
+    except IAMTransientError as e:
+        console.print(f'[red]IAM query failed: {e}[/]')
+        return 1
+    if isinstance(bundle, IAMMissing):
+        console.print(f'[yellow]No IAM record for {label} {value}[/]')
+        return 1
+
+    summary = iam_person_summary(bundle)
+    if args.yaml:
+        print_yaml(summary)
+        return 0
+
+    who = summary['username'] or summary['iam_id']
+    console.print(Panel(render_person_summary(summary),
+                        title=f'[bold]IAM query:[/] [green]{who}[/]',
+                        border_style='cyan', expand=False))
+    return 0
+
+
+@iam_query_cmd.args()
+def _(parser: ArgParser):
+    ident = parser.add_mutually_exclusive_group(required=True)
+    ident.add_argument('--user', '-u', default=None, metavar='USER',
+                       help='Kerberos username (IAM userId)')
+    ident.add_argument('--email', default=None,
+                       help='Email address in the IAM contact info')
+    ident.add_argument('--iam-id', type=int, default=None, metavar='ID',
+                       help='IAM ID')
+    ident.add_argument('--mothra-id', type=_mothra_id_arg, default=None,
+                       metavar='ID',
+                       help='Mothra ID; leading zeros are optional, so the '
+                            'uid of an IAM-created user works')
 
 
 # ---------------------------------------------------------------------------

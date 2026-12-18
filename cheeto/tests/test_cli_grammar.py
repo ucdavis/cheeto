@@ -27,6 +27,7 @@ VERBS = {
 # list short and deliberate — anything new should justify itself here.
 EXCEPTIONS = {
     ('history',),
+    ('iam', 'query'),
     ('iam', 'reap'),
     ('ldap', 'bootstrap'),
     ('ldap', 'backfill'),

@@ -29,6 +29,7 @@ from .iamapi.api.people_associations_controller import get_pps_assocs_using_iam_
 from .iamapi.api.people_ctlr import (
     get_person_using_iam_id,
     search_contact_info,
+    search_people,
     search_pri_kerb_acct,
 )
 from .iamapi.client import Client
@@ -56,6 +57,24 @@ class IAMMissing:
 
 
 IAM_MISSING: Final = IAMMissing()
+
+
+# Identifier kinds that `AsyncIAMAPI.find_user_bundle` resolves to an IAM ID.
+IAM_LOOKUP_KEYS: Final = ('username', 'email', 'iam_id', 'mothra_id')
+
+
+def format_mothra_id(mothra_id: int | str) -> str:
+    """Render a Mothra ID in the form the IAM API matches on.
+
+    IAM keeps `mothraId` as a zero-padded 8-digit string ('01000001') and
+    its search is an exact match: the int form we store on
+    `UCDIAMPerson.mothra_id` / `User.uid` (1000001) finds nothing unpadded.
+    Raises ValueError when the value is not a non-negative integer.
+    """
+    text = str(mothra_id).strip()
+    if not (text.isascii() and text.isdigit()):
+        raise ValueError(f'Invalid Mothra ID: {mothra_id!r}')
+    return text.zfill(8)
 
 
 class IAMUserPayload(NamedTuple):
@@ -152,6 +171,20 @@ class AsyncIAMAPI:
             return results
         return results[0] if results else IAM_MISSING
 
+    async def resolve_iam_id_by_mothra_id(
+        self, mothra_id: int | str,
+    ) -> dict | IAMMissing:
+        """Look up a user's IAM record by Mothra ID (people search).
+        Returns the first hit dict (containing `iamId`), or IAM_MISSING.
+        Raises ValueError when `mothra_id` is not a non-negative integer."""
+        results = await self._call(
+            search_people.asyncio_detailed,
+            mothra_id=format_mothra_id(mothra_id),
+        )
+        if isinstance(results, IAMMissing):
+            return results
+        return results[0] if results else IAM_MISSING
+
     async def get_person(self, iam_id: int) -> dict | IAMMissing:
         """Fetch the full IAM person record. Returns dict or IAM_MISSING."""
         results = await self._call(
@@ -205,6 +238,33 @@ class AsyncIAMAPI:
         return IAMUserPayload(
             person=person, associations=associations, divisions=divisions,
         )
+
+    async def find_user_bundle(
+        self, key: str, value: int | str,
+    ) -> IAMUserPayload | IAMMissing:
+        """Resolve one identifier to an IAM ID, then fetch the bundle.
+
+        `key` is one of IAM_LOOKUP_KEYS. No cheeto `User` is involved: this
+        is the lookup behind `ng iam query`, for people we may not have a
+        record for. Returns IAM_MISSING when the identifier does not resolve
+        or the resolved IAM ID has no person record.
+        """
+        if key == 'iam_id':
+            return await self.fetch_user_bundle(int(value))
+        if key == 'username':
+            record = await self.resolve_iam_id_by_username(str(value))
+        elif key == 'email':
+            record = await self.resolve_iam_id_by_email(str(value))
+        elif key == 'mothra_id':
+            record = await self.resolve_iam_id_by_mothra_id(value)
+        else:
+            raise ValueError(
+                f'Unknown IAM lookup key {key!r} '
+                f'(allowed: {list(IAM_LOOKUP_KEYS)})'
+            )
+        if isinstance(record, IAMMissing):
+            return IAM_MISSING
+        return await self.fetch_user_bundle(int(record['iamId']))
 
 
 # ---------------------------------------------------------------------------

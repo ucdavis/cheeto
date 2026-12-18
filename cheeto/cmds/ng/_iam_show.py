@@ -1,11 +1,13 @@
-"""Display helpers for the IAM offboarding state shown by `ng user show` and
-`ng iam show`.
+"""Display helpers for IAM data: the offboarding state shown by
+`ng user show` and `ng iam show`, and the live person record shown by
+`ng iam query`.
 
-The commands do the DB access; this module derives the offboarding phase
-from a user's stored IAM bookkeeping plus their status and `expires_at`, and
-renders it as rows on a two-column Rich table. The phase logic mirrors the
-state machine in `cheeto.operations.iam` (`SyncUserIAM` and
-`ReapOffboardedUsers`) but performs no I/O.
+The commands do the DB and IAM access; nothing here performs I/O. The
+offboarding helpers derive the phase from a user's stored IAM bookkeeping
+plus their status and `expires_at`, and render it as rows on a two-column
+Rich table. The phase logic mirrors the state machine in
+`cheeto.operations.iam` (`SyncUserIAM` and `ReapOffboardedUsers`). The person
+helpers flatten a live IAM lookup bundle to the fields cheeto uses.
 """
 
 from __future__ import annotations
@@ -14,6 +16,11 @@ from datetime import datetime, timedelta
 
 from rich.table import Table
 
+from ...iam_async import (
+    IAMUserPayload,
+    _build_associations,
+    _user_types_from_person,
+)
 from ...models.user import UCDIAMInfo
 from ...operations.iam import _naive_utc
 
@@ -207,3 +214,92 @@ def add_offboarding_rows(table: Table, offboarding: dict | None) -> None:
             'offboarding',
             '[red]missing — first_missing_at not recorded[/]',
         )
+
+
+# ---------------------------------------------------------------------------
+# Live person record (`ng iam query`)
+# ---------------------------------------------------------------------------
+
+
+# (summary key, IAM person field) for the IDs IAM keeps beside iamId and
+# mothraId. Most are null for a given person: employees have no studentId.
+_OTHER_ID_FIELDS = (
+    ('employee_id', 'employeeId'),
+    ('student_id', 'studentId'),
+    ('pps_id', 'ppsId'),
+    ('banner_pidm', 'bannerPIdM'),
+    ('external_id', 'externalId'),
+)
+
+
+def _opt_int(value) -> int | None:
+    return None if value in (None, '') else int(value)
+
+
+def iam_person_summary(payload: IAMUserPayload) -> dict:
+    """Flatten a live IAM lookup bundle to the fields cheeto uses.
+
+    `username`, `email`, `fullname` and `mothra_id` are the values
+    `ng user new iam` creates a user from (uid == gid == mothra_id), and
+    `user_types` and `associations` are the snapshot an IAM sync stores on
+    `User.iam.person`. `iam_id` and `mothra_id` are ints, as on the stored
+    snapshot; the other IDs stay strings because IAM zero-pads them. Unlike
+    `build_ucdiam_person`, a field IAM leaves null comes back as None instead
+    of raising: this is for people we may never create.
+    """
+    person = payload.person
+    summary = {
+        'username': person.get('userId'),
+        'fullname': person.get('dFullName') or person.get('oFullName'),
+        'email': person.get('campusEmail') or person.get('email'),
+        'iam_id': _opt_int(person.get('iamId')),
+        'mothra_id': _opt_int(person.get('mothraId')),
+    }
+    for key, field in _OTHER_ID_FIELDS:
+        summary[key] = person.get(field)
+    summary['user_types'] = _user_types_from_person(person)
+    summary['associations'] = [
+        {
+            'org_name': a.org_name,
+            'dept_name': a.dept_name,
+            'title': a.title,
+            'title_type': a.title_type,
+        }
+        for a in _build_associations(payload.associations, payload.divisions)
+    ]
+    summary['modified_at'] = person.get('modifyDate')
+    return summary
+
+
+def render_person_summary(summary: dict) -> Table:
+    """Render one `iam_person_summary()` result as a two-column (label,
+    value) Rich table. The other IDs and `modified_at` only get a row when
+    IAM has a value for them."""
+    none = '[dim](none)[/]'
+    table = Table(show_header=False, box=None, pad_edge=False, padding=(0, 1))
+    table.add_column(style='bold cyan', no_wrap=True)
+    table.add_column()
+
+    for key in ('username', 'fullname', 'email', 'iam_id', 'mothra_id'):
+        value = summary.get(key)
+        table.add_row(key, none if value is None else str(value))
+    for key, _ in _OTHER_ID_FIELDS:
+        if summary.get(key):
+            table.add_row(key, str(summary[key]))
+    table.add_row('user_types', ', '.join(summary['user_types']) or none)
+    if summary.get('modified_at'):
+        table.add_row('modified_at', str(summary['modified_at']))
+
+    if summary['associations']:
+        sub = Table(show_header=True, box=None, pad_edge=False, padding=(0, 1))
+        sub.add_column('org', style='green')
+        sub.add_column('dept', style='cyan')
+        sub.add_column('title', style='magenta')
+        sub.add_column('class', style='dim')
+        for a in summary['associations']:
+            sub.add_row(a['org_name'], a['dept_name'], a['title'],
+                        a['title_type'])
+        table.add_row('associations', sub)
+    else:
+        table.add_row('associations', none)
+    return table

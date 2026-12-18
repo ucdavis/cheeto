@@ -83,6 +83,13 @@ Used when we have email but no IAM ID or user name.
 
 Core user information.
 
+`search_people`: given `mothra_id`, returns a list of person records of the same shape as
+`get_person_using_iam_id`. The match is exact on the zero-padded 8-digit string
+(`'01000001'`); the int form we store (`1000001`, also the uid) returns an empty list.
+Format the value with `format_mothra_id` in `cheeto/iam_async.py`.
+
+Used when we have a Mothra ID but no IAM ID (`ng iam query --mothra-id`).
+
 `get_pps_assocs_using_iam_id`: given `iam_id`, returns departmental associations / titles. JSON shape:
 
 ```
