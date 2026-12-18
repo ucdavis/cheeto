@@ -2,6 +2,7 @@
 catalog comes from the op registry, not from History documents."""
 
 import io
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -155,7 +156,9 @@ class TestHistoryParser:
                     if p.prog.endswith(prog_suffix))
 
     def test_usage_does_not_list_every_op(self):
-        usage = self._parser('ng history').format_usage()
+        # argparse colors the usage when FORCE_COLOR is set (CI sets it).
+        usage = re.sub(r'\x1b\[[0-9;]*m', '',
+                       self._parser('ng history').format_usage())
         assert '[--op OP]' in usage
         assert 'create_user' not in usage
 

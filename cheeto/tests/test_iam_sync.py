@@ -47,7 +47,12 @@ from ..operations import (
 from ..operations.iam import _iam_user_fields
 from ..queries import resolve_access_names
 
-from .conftest import MONGODB_PORT, seed_access_status_groups, status_link
+from .conftest import (
+    MONGODB_PORT,
+    seed_access_status_groups,
+    status_link,
+    use_plain_console,
+)
 
 
 BEANIE_TEST_DB = 'cheeto_iam_test'
@@ -1411,6 +1416,7 @@ class TestIamQueryCmd:
         from cheeto.cmds.ng import iam as iam_cmds
         monkeypatch.setattr(iam_cmds, 'AsyncIAMAPI',
                             lambda cfg: make_iam_api(handler))
+        use_plain_console(monkeypatch, iam_cmds)
         return await iam_cmds.iam_query_cmd.func(args)
 
     @pytest.mark.parametrize('ident', [

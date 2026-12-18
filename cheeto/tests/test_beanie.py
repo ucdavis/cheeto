@@ -112,7 +112,13 @@ from ..operations import (
 from ..queries.storage import MountOptionResolver, effective_mount_options
 from ..queries.user import root_authorized_keys_text, root_ssh_keys
 
-from .conftest import MONGODB_PORT, access_links, seed_access_status_groups, status_link
+from .conftest import (
+    MONGODB_PORT,
+    access_links,
+    seed_access_status_groups,
+    status_link,
+    use_plain_console,
+)
 
 
 BEANIE_TEST_DB = 'cheeto_beanie_test'
@@ -9198,6 +9204,7 @@ class TestHippoReprocessCmd:
                             self.postback)
         monkeypatch.setattr(hippo_cmds, 'AsyncIAMAPI', lambda cfg: self.iam)
         monkeypatch.setattr(hippo_cmds, 'hippoapi_client', fake_hippo_client)
+        use_plain_console(monkeypatch, hippo_cmds)
         # @commands.register wraps the coroutine in a ponderosa SubCmd.
         return await hippo_cmds.hippo_reprocess.func(args)
 
