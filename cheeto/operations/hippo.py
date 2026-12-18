@@ -620,6 +620,9 @@ class HippoEventProcessor:
                 logger.error(msg)
                 record.status = 'Failed'
                 record.last_error = msg
+                # Terminal, like the failure after max_tries below:
+                # `/status/hippo` counts the failures by this time.
+                record.completed_at = datetime.now(timezone.utc)
                 if post_back and await _postback(hippo_client, upstream.id,
                                                  'Failed'):
                     record.posted_back_at = datetime.now(timezone.utc)

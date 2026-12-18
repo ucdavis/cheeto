@@ -112,20 +112,225 @@ overlapping syncs.
 Each task run executes in a fresh event loop with a fresh beanie client
 (`AsyncMongoClient` is loop-bound). Operations are attributed to the
 `daemon.author` user in History. A `slurm_sync`/`ldap_sync` run that
-would exceed its `max_deletions` guard fails the task — visible in
-`celery_taskmeta` — instead of deleting.
+would exceed its `max_deletions` guard fails the task instead of deleting.
+An `ldap_sync` run also fails if its prune or its automount step had an
+error; the user and group records are synced first in each case.
+
+Each run writes its start and its end to the `task_status` collection
+(`models/task_status.py`): one document for each (task, site), with the
+state, the time of the last success and the number of failures since then.
+The `/status` routes of the REST API read it; see
+[Monitoring (Icinga)](#monitoring-icinga). `celery_taskmeta` keeps the
+result of every run for one day.
 
 ### REST API
 
-FastAPI app served by `cheeto daemon api`:
+FastAPI app served by `cheeto daemon api`. Every route is a `GET` and
+returns JSON. `{site}` is a site name, an fqdn or an alias.
 
 ```
-GET /puppet/root-keys/{site}   root authorized_keys for site admins (text)
-GET /puppet/storage/{site}     legacy puppet zfs/nfs storage structure (JSON)
+GET /puppet/root-keys/{site}   root authorized_keys entries for site admins
+GET /puppet/storage/{site}     legacy puppet zfs/nfs storage structure
+GET /puppet/accounts/{site}    the site in the shape of the legacy all.yaml
+
+GET /sites                     sites
+GET /sites/{site}              one site, with its sticky groups and accounts
+GET /sites/{site}/users        every user at the site (bulk)
+GET /sites/{site}/groups       every group at the site (bulk)
+
+GET /users                     users; filters: type, status, access, site, group
+GET /users/{username}          global record
+GET /users/{username}/ssh-keys
+GET /users/{username}/sites    per-site overrides and effective values
+GET /users/{username}/sites/{site}
+GET /users/{username}/sites/{site}/groups|slurm|storage
+
+GET /groups                    groups; filters: type, site, user
+GET /groups/{groupname}        global record
+GET /groups/{groupname}/sites/{site}
+GET /groups/{groupname}/sites/{site}/members|slurm|storage
+
+GET /sites/{site}/slurm/accounts|partitions|qos|qos/{name}
+GET /sites/{site}/slurm/associations      configured (account, partition, qos)
+GET /sites/{site}/slurm/allocations
+GET /sites/{site}/slurm/user-associations effective per-user rows (sync state)
+
+GET /sites/{site}/storage/storages|volumes|automount-maps
+
+GET /health                    200 if the API can read its database (no key)
+GET /version                   the cheeto version (no key)
+GET /status                    the API process, the database, the daemon tasks
+GET /status/tasks              last run of each daemon task
+GET /status/tasks/{task}       check: one task; ?site= ?max_age=
+GET /status/hippo              check: HiPPO events; ?max_failed= ?max_pending_age=
+GET /status/api-keys           check: keys that end soon; ?min_days=
+GET /status/ldap               check: records that wait for the LDAP sync
 ```
 
-If `api.api_key` is set in the config, requests must send a matching
-`X-API-Key` header; unknown sites return 404.
+The response models are in `cheeto/daemon/schemas.py`. The app serves the
+OpenAPI schema at `<prefix>/openapi.json` and a browser at `<prefix>/docs`
+(below `api.prefix`, so one reverse proxy rule for the prefix covers them).
+
+An unknown site, user or group returns 404, except on `/puppet/root-keys`,
+which then returns the global key set. The API never returns a password
+hash.
+
+`/puppet/accounts/{site}` is for clients that read
+`domains/<fqdn>/merged/all.yaml` from the puppet.hpc repo today. It returns
+the same `user`, `group` and `share` maps as JSON, from the same code
+(`queries/puppet_legacy.py`), with one difference: the user records have no
+`password` key. It is the slowest route (about 2.5 s for 2200 users). The
+database reads run on the event loop, and the build of the document runs in
+a thread (`asyncio.to_thread`), so other requests get an answer in that
+time. Use `api.cache` with it.
+
+#### API keys and scopes
+
+Every request must send a key in the `X-API-Key` header. The exceptions, by
+design:
+
+- The schema (`<prefix>/openapi.json`) and the two documentation pages
+  (`<prefix>/docs`, `<prefix>/redoc`). They show the shape of the API and no
+  data.
+- `<prefix>/health` and `<prefix>/version`, for a monitoring check. They
+  show no data of a user, a group or a site.
+
+A key holds a list of scopes, and each route needs one scope:
+
+| Scope | Routes |
+|---|---|
+| `puppet` | `/puppet/root-keys/*`, `/puppet/storage/*` (includes the root SSH keys) |
+| `legacy` | `/puppet/accounts/*` (the legacy `all.yaml` of a site) |
+| `sites` | `/sites`, `/sites/{site}` |
+| `users` | `/users/*` and `/sites/{site}/users` |
+| `groups` | `/groups/*` and `/sites/{site}/groups` |
+| `slurm` | `/sites/{site}/slurm/*` |
+| `storage` | `/sites/{site}/storage/*` |
+| `status` | `/status` and `/status/*` (for the monitoring system) |
+
+```
+cheeto ng apikey new hippo --scope sites --scope users --scope groups \
+                           --scope slurm --scope storage --comment 'HiPPO team'
+cheeto ng apikey new puppet --scope puppet [--expires 2027-06-01]
+cheeto ng apikey list [--all]
+cheeto ng apikey revoke KEY_ID
+```
+
+- `new` prints the key (`cheeto_<key id>_<secret>`) one time. cheeto stores
+  only a SHA-256 hash of the secret and cannot show the key again.
+  `--scope ALL` gives every scope.
+- `revoke` takes the key id from `list`. The API refuses the key from the
+  next request. The record stays, and `list --all` shows it.
+- To rotate, issue a second key with the same name, change the client, then
+  revoke the old key id. `list` shows when each key was last used (the API
+  records it at most one time in 5 minutes for each key).
+- A missing or invalid key gets `401`. A valid key without the scope of the
+  route gets `403`.
+- `scripts/query-api.sh` reads the key from `$CHEETO_API_KEY` and gives it
+  to curl on stdin. Do not put a key on a command line (`curl -H 'X-API-Key:
+  ...'`, or the `-k` option of the script): other local users can read the
+  arguments of a process with `ps`.
+- `api.api_key` in the config is an optional static key with every scope.
+  It exists for the change from the single shared key; remove it when each
+  client has its own key. Without it the API is NOT open: only
+  `api.allow_anonymous: true` turns the check off.
+
+#### Response cache
+
+The slow routes are CPU work in the one event loop of the API process, so
+concurrent requests queue. An `api.cache` block turns on an in-process
+cache of the finished responses (`cheeto/daemon/cache.py`):
+
+```yaml
+api:
+  default:
+    cache:
+      ttl: 60           # seconds a response is fresh
+      stale: 600        # more seconds it is served while one refresh runs
+      max_entries: 4096
+```
+
+- Concurrent requests for one URL share one computation.
+- A response older than `ttl` is still returned at once, and one background
+  task replaces it. A response older than `ttl + stale` is computed again
+  before the request returns.
+- Only `200` responses are stored. The API key and its scope are checked
+  on every request, before the cache.
+- Writes come from other processes, so entries expire by time only. A
+  change shows after `ttl` seconds, or after about two poll intervals for a
+  client that polls at the `ttl` interval.
+- Response headers: `X-Cache` (`hit`, `stale` or `miss`), `Age`, `ETag` and
+  `Cache-Control`. A request with a matching `If-None-Match` gets `304`.
+- To get a new response after a manual change, send `Cache-Control: no-cache`:
+  `CURL_OPTS='-H Cache-Control:no-cache' scripts/query-api.sh sites/farm/users`.
+
+Without the block, every request runs its handler.
+
+### Monitoring (Icinga)
+
+The API has two kinds of routes for a monitoring system. A check route says
+its result with the HTTP code, so `check_http` is sufficient.
+
+**Health, no key.** `GET /health` does one small read of the database, with
+a time limit of 2 seconds. It returns `200 {"status": "ok"}` or
+`503 {"status": "unavailable"}`. Set the timeout of the check above 2
+seconds.
+
+```
+check_http -H cheeto.example.edu -S -u /cheeto/health -e 200 -t 5
+```
+
+In a container, use the same URL as the health check of the `api` role
+only. It is a readiness check: it fails when MongoDB is down.
+
+`GET /version` returns `{"name": "cheeto", "version": "2.8.0"}`.
+
+**Status, scope `status`.** Issue one key for the monitoring system:
+`cheeto ng apikey new icinga --scope status`. `GET /status` is the overview
+and always returns `200`. The routes below it are checks. Each returns `200`
+(`"status": "ok"`) or `503` (`"status": "critical"`, with the reasons in
+`problems`), with the same body. The limits are query parameters, so they
+are set in the service definitions of Icinga. A limit that is not sent is
+not checked.
+
+| Check | Critical when |
+|---|---|
+| `/status/tasks/{task}?max_age=S` | The last success of the task is older than `S` seconds, or the task has no recorded run. |
+| `/status/tasks/{task}` | The last finished run of the task failed, or the task has no recorded run. |
+| `/status/hippo?max_failed=N` | More than `N` events failed for good in the last `failed_window` seconds (default: one day). |
+| `/status/hippo?max_pending_age=S` | A received event is pending for more than `S` seconds. |
+| `/status/api-keys?min_days=D` | A key that is not revoked ends in fewer than `D` days, or is expired. |
+| `/status/ldap?max_age=S` | A record that waits for the LDAP sync was last changed more than `S` seconds ago. |
+
+```
+check_http -H cheeto.example.edu -S -e 200 -t 10 -k "X-API-Key: $KEY" \
+    -u '/cheeto/status/tasks/ldap_sync?site=farm&max_age=1800'
+```
+
+- `{task}` is `hippo_process`, `iam_sync`, `reap`, `ldap_sync`, `slurm_sync`,
+  `sympa_export` or `puppet_sync`. For a per-site task, send `site=<name>`.
+  Without `site`, each site that the task ran for is checked. A site where
+  the task never ran is then not seen, so name the site.
+- Use `max_age` for a scheduled task, with a value of a few intervals. It
+  also finds a task that does not run at all: a worker, the beat process or
+  the broker is down, or a run hangs. No connection from the API to RabbitMQ
+  is necessary.
+- A per-record error of the LDAP sync does not fail the task. The record
+  stays in the backlog, and `/status/ldap` is the check that finds it.
+  Without `site`, the check reads each site that has an `ldap_sync` run.
+- An expired key stays critical until you revoke it. If the alert stopped
+  when the key expired, it would stop when the client of the key breaks.
+- The status routes are not cached. If the database does not answer in 5
+  seconds, a status route returns `503` with `"database unavailable"`.
+- A response never has the text of an error. The exception class of a failed
+  task is shown (`error_type`); the text is in the worker log and in
+  `celery_taskmeta`.
+- `check_http` takes the key on its command line, where other local users
+  of the monitoring host can read it with `ps`. Give that key the `status`
+  scope only.
+- Before a downgrade to a version without the `status` scope, revoke the
+  keys that hold it. The older version cannot read a key with a scope that
+  it does not know, and `cheeto ng apikey list` fails.
 
 ### Monitoring (Flower)
 
@@ -366,8 +571,15 @@ Operational notes:
 - One-off manual runs of any sync remain available via the CLI
   (`cheeto ng slurm sync`, `cheeto ng ldap sync-site`,
   `cheeto ng iam sync-all`, `cheeto ng hippo process`).
-- The API serves credential material (root keys); set `api.api_key`
-  and/or bind it to a management network.
+- The API serves credential material (root keys). Every data route needs
+  an API key with the scope of the route (see "API keys and scopes"); only
+  the schema, the documentation pages, `/health` and `/version` need none.
+  Do not set `api.allow_anonymous` in production. Bind the API to a
+  management network, or put it behind a reverse proxy that forwards only
+  the prefix.
+- A manual `cheeto ng ldap sync-site` or `cheeto ng slurm sync` does not
+  write to `task_status`. Only the runs of the daemon count for the
+  `/status/tasks` checks.
 
 ## Development
 

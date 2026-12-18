@@ -75,6 +75,11 @@ class HippoEvent(BaseDocument):
                 unique=True,
             ),
             IndexModel([('status', pymongo.ASCENDING)]),
+            # "Failed in the last N hours" (`queries/daemon_status.py`):
+            # with `status` alone, that count reads every failed event
+            # ever, each with its payload and its traceback.
+            IndexModel([('status', pymongo.ASCENDING),
+                        ('completed_at', pymongo.DESCENDING)]),
             IndexModel([('action', pymongo.ASCENDING)]),
             IndexModel([('site', pymongo.ASCENDING)]),
             IndexModel([('target_user', pymongo.ASCENDING)]),
