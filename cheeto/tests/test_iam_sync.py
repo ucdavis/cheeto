@@ -1368,6 +1368,26 @@ class TestFindUserBundle:
             with pytest.raises(ValueError, match='Unknown IAM lookup key'):
                 await api.find_user_bundle('uid', 1000001)
 
+    async def test_resolve_iam_id_stops_before_the_person_fetch(self):
+        seen = []
+        async with self._api(seen) as api:
+            assert await api.resolve_iam_id('username', 'jdoe') == 1000000001
+            assert await api.resolve_iam_id('mothra_id', 1000001) == 1000000001
+        assert self._paths(seen) == [
+            '/iam/people/prikerbacct/search', '/iam/people/search',
+        ]
+
+    async def test_resolve_iam_id_passes_an_iam_id_through(self):
+        # No request: only get_person decides if the person exists.
+        seen = []
+        async with self._api(seen, person=[]) as api:
+            assert await api.resolve_iam_id('iam_id', '1000000001') == 1000000001
+        assert seen == []
+
+    async def test_resolve_iam_id_missing(self):
+        async with self._api([], person=[]) as api:
+            assert await api.resolve_iam_id('email', 'ghost@x.test') is IAM_MISSING
+
     async def test_transient_error_propagates(self):
         async with make_iam_api(make_iam_handler(raise_transport=True)) as api:
             with pytest.raises(IAMTransientError):

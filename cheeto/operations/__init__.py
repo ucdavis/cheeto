@@ -84,6 +84,7 @@ from .slurm import (
     RemoveSlurmQOS,
     SyncSlurm,
 )
+from .hippo import ReprocessHippoEvent, ReprocessHippoEventResult
 from .iam import (
     ReapOffboardedUsers,
     SyncAllUsersIAM,

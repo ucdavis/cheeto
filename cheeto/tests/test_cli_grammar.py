@@ -34,6 +34,7 @@ EXCEPTIONS = {
     ('ldap', 'prune'),
     ('ldap', 'clear-tree'),
     ('hippo', 'process'),
+    ('hippo', 'reprocess'),
     ('slurm', 'provision'),
     ('storage', 'rehome'),
     ('storage', 'backfill-hosts'),

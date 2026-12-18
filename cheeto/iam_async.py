@@ -239,18 +239,17 @@ class AsyncIAMAPI:
             person=person, associations=associations, divisions=divisions,
         )
 
-    async def find_user_bundle(
+    async def resolve_iam_id(
         self, key: str, value: int | str,
-    ) -> IAMUserPayload | IAMMissing:
-        """Resolve one identifier to an IAM ID, then fetch the bundle.
+    ) -> int | IAMMissing:
+        """Resolve one identifier to an IAM ID.
 
-        `key` is one of IAM_LOOKUP_KEYS. No cheeto `User` is involved: this
-        is the lookup behind `ng iam query`, for people we may not have a
-        record for. Returns IAM_MISSING when the identifier does not resolve
-        or the resolved IAM ID has no person record.
+        `key` is one of IAM_LOOKUP_KEYS. An `iam_id` is returned as given,
+        with no request: only `get_person` decides if that person exists.
+        Returns IAM_MISSING when a search finds no record.
         """
         if key == 'iam_id':
-            return await self.fetch_user_bundle(int(value))
+            return int(value)
         if key == 'username':
             record = await self.resolve_iam_id_by_username(str(value))
         elif key == 'email':
@@ -264,7 +263,22 @@ class AsyncIAMAPI:
             )
         if isinstance(record, IAMMissing):
             return IAM_MISSING
-        return await self.fetch_user_bundle(int(record['iamId']))
+        return int(record['iamId'])
+
+    async def find_user_bundle(
+        self, key: str, value: int | str,
+    ) -> IAMUserPayload | IAMMissing:
+        """Resolve one identifier to an IAM ID, then fetch the bundle.
+
+        `key` is one of IAM_LOOKUP_KEYS. No cheeto `User` is involved: this
+        is the lookup behind `ng iam query`, for people we may not have a
+        record for. Returns IAM_MISSING when the identifier does not resolve
+        or the resolved IAM ID has no person record.
+        """
+        iam_id = await self.resolve_iam_id(key, value)
+        if isinstance(iam_id, IAMMissing):
+            return IAM_MISSING
+        return await self.fetch_user_bundle(iam_id)
 
 
 # ---------------------------------------------------------------------------

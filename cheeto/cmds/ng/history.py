@@ -1,7 +1,5 @@
 from argparse import Namespace
-from datetime import timezone
 
-from dateutil import parser as dateparser
 from ponderosa import ArgParser
 from rich.table import Table
 
@@ -11,16 +9,7 @@ from ...models.user import User
 from ...operations import operation_names
 from ...queries import find_history
 from ...yaml import print_yaml
-from ._args import user_args, yaml_args
-
-
-def _parse_dt(value: str):
-    """Parse a date or datetime string; a naive value is taken as UTC to match
-    how History timestamps are stored and displayed."""
-    dt = dateparser.parse(value)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt
+from ._args import parse_utc_datetime, user_args, yaml_args
 
 
 @user_args.apply()
@@ -41,9 +30,9 @@ async def history_cmd(args: Namespace):
     since = until = None
     try:
         if args.since:
-            since = _parse_dt(args.since)
+            since = parse_utc_datetime(args.since)
         if args.until:
-            until = _parse_dt(args.until)
+            until = parse_utc_datetime(args.until)
     except (ValueError, OverflowError) as e:
         console.print(f'[red]Could not parse date/time: {e}[/]')
         return 1

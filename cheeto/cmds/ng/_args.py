@@ -9,6 +9,7 @@ import argparse
 import re
 from datetime import datetime, timedelta, timezone
 
+from dateutil import parser as dateparser
 from dateutil.parser import isoparse
 from dateutil.relativedelta import relativedelta
 from ponderosa import ArgParser, arggroup
@@ -74,6 +75,27 @@ def expirable_value(raw: str) -> datetime | str:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt
+
+
+def parse_utc_datetime(value: str) -> datetime:
+    """Parse a date or datetime string; a naive value is taken as UTC to match
+    how timestamps are stored and displayed. Raises ValueError or
+    OverflowError on a value dateutil cannot parse."""
+    dt = dateparser.parse(value)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def utc_datetime_arg(raw: str) -> datetime:
+    """argparse type for --since / --until style flags: `parse_utc_datetime`
+    with the parse failure reported as a usage error."""
+    try:
+        return parse_utc_datetime(raw)
+    except (ValueError, OverflowError) as e:
+        raise argparse.ArgumentTypeError(
+            f'{raw!r} is not a recognized date or datetime ({e})'
+        ) from e
 
 
 @arggroup('expirable')
