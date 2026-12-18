@@ -1,5 +1,6 @@
-"""Unit tests for the IAM offboarding display helpers behind `ng user show`
-and `ng iam show` (`cheeto/cmds/ng/_iam_show.py`). Pure: no DB, no fixtures.
+"""Unit tests for the IAM display helpers in `cheeto/cmds/ng/_iam_show.py`:
+the offboarding state behind `ng user show` and `ng iam show`, and the live
+person record behind `ng iam query`. Pure: no DB, no fixtures.
 
 The phase table mirrors `cheeto.operations.iam`: missing -> in grace ->
 offboarding (expires_at set) -> inactive (reaped), plus the edge phases the
@@ -17,7 +18,10 @@ from cheeto.cmds.ng._iam_show import (
     add_offboarding_rows,
     fmt_remaining,
     iam_offboarding,
+    iam_person_summary,
+    render_person_summary,
 )
+from cheeto.iam_async import IAMUserPayload, format_mothra_id
 from cheeto.models.user import UCDIAMInfo, UCDIAMPerson
 from cheeto.yaml import dumps
 
@@ -56,6 +60,10 @@ def _render(offboarding) -> str:
     table.add_column()
     table.add_column()
     add_offboarding_rows(table, offboarding)
+    return _export(table)
+
+
+def _export(table: Table) -> str:
     # Wide console so no value wraps; collapse the column padding so a
     # 'label value' substring assert reads naturally.
     console = Console(record=True, width=400, file=io.StringIO())
@@ -321,3 +329,137 @@ class TestYamlSafe:
         text = dumps({'offboarding': _phase(**IN_GRACE)})
         assert 'in_grace' in text
         assert '1d 12h' in text
+
+
+# ---------------------------------------------------------------------------
+# Live person record (`ng iam query`)
+# ---------------------------------------------------------------------------
+
+
+# Shaped like a real get_person_using_iam_id result (.claude/rules/iam.md).
+QUERY_PERSON = {
+    'iamId': '1000000001',
+    'mothraId': '01000001',
+    'ppsId': None,
+    'employeeId': '01234567',
+    'studentId': None,
+    'bannerPIdM': None,
+    'externalId': None,
+    'oFullName': 'Jane O Doe',
+    'dFullName': 'Jane Doe',
+    'isEmployee': True,
+    'isHSEmployee': False,
+    'isFaculty': False,
+    'isStudent': False,
+    'isStaff': True,
+    'isExternal': False,
+    'modifyDate': '2026-01-01 00:00:00',
+    'userId': 'jdoe',
+    'campusEmail': 'jdoe@example.edu',
+}
+QUERY_ASSOC = {
+    'bouOrgOId': 'ORG-A',
+    'apptDeptCode': '999001',
+    'apptDeptOfficialName': 'EXAMPLE DEPARTMENT',
+    'titleOfficialName': 'EXAMPLE-TITLE',
+    'emplClassDesc': 'Staff: Career',
+}
+QUERY_DIVISION = {'deptCode': '99', 'deptOfficialName': 'EXAMPLE COLLEGE'}
+
+
+def _payload(person=QUERY_PERSON, associations=(QUERY_ASSOC,)):
+    return IAMUserPayload(person=person, associations=list(associations),
+                          divisions={'ORG-A': QUERY_DIVISION})
+
+
+class TestFormatMothraId:
+
+    @pytest.mark.parametrize('raw, expected', [
+        (1000001, '01000001'),      # User.uid / UCDIAMPerson.mothra_id form
+        ('1000001', '01000001'),
+        ('01000001', '01000001'),   # already the IAM form
+        (' 42 ', '00000042'),
+        ('123456789', '123456789'),
+    ])
+    def test_pads_to_eight_digits(self, raw, expected):
+        assert format_mothra_id(raw) == expected
+
+    @pytest.mark.parametrize('raw', ['', 'jdoe', '-5', '1.5', '12a', '²'])
+    def test_rejects_non_integers(self, raw):
+        with pytest.raises(ValueError, match='Invalid Mothra ID'):
+            format_mothra_id(raw)
+
+
+class TestIamPersonSummary:
+
+    def test_full_record(self):
+        assert iam_person_summary(_payload()) == {
+            'username': 'jdoe',
+            'fullname': 'Jane Doe',
+            'email': 'jdoe@example.edu',
+            'iam_id': 1000000001,
+            'mothra_id': 1000001,
+            # Not an int: IAM zero-pads the other IDs.
+            'employee_id': '01234567',
+            'student_id': None,
+            'pps_id': None,
+            'banner_pidm': None,
+            'external_id': None,
+            'user_types': ['employee', 'staff'],
+            'associations': [{
+                'org_name': 'EXAMPLE COLLEGE',
+                'dept_name': 'EXAMPLE DEPARTMENT',
+                'title': 'EXAMPLE-TITLE',
+                'title_type': 'Staff: Career',
+            }],
+            'modified_at': '2026-01-01 00:00:00',
+        }
+
+    def test_fullname_falls_back_to_official_name(self):
+        person = {**QUERY_PERSON, 'dFullName': None}
+        assert iam_person_summary(_payload(person))['fullname'] == 'Jane O Doe'
+
+    def test_sparse_record_does_not_raise(self):
+        # A person with no kerberos account, email or Mothra ID still has a
+        # record worth showing; build_ucdiam_person would raise here.
+        summary = iam_person_summary(
+            _payload({'iamId': '1000000002', 'isExternal': True}, ())
+        )
+        assert summary['iam_id'] == 1000000002
+        assert summary['user_types'] == ['external']
+        assert summary['associations'] == []
+        for key in ('username', 'fullname', 'email', 'mothra_id',
+                    'employee_id', 'modified_at'):
+            assert summary[key] is None
+
+    def test_dumps_as_yaml(self):
+        text = dumps(iam_person_summary(_payload()))
+        assert 'username: jdoe' in text
+        assert 'mothra_id: 1000001' in text
+
+
+class TestRenderPersonSummary:
+
+    def test_full_record(self):
+        text = _export(render_person_summary(iam_person_summary(_payload())))
+        for row in ('username jdoe', 'fullname Jane Doe',
+                    'email jdoe@example.edu', 'iam_id 1000000001',
+                    'mothra_id 1000001', 'employee_id 01234567',
+                    'user_types employee, staff',
+                    'modified_at 2026-01-01 00:00:00',
+                    'EXAMPLE COLLEGE EXAMPLE DEPARTMENT EXAMPLE-TITLE '
+                    'Staff: Career'):
+            assert row in text
+        # IDs that IAM leaves null get no row.
+        assert 'student_id' not in text
+        assert 'pps_id' not in text
+
+    def test_sparse_record(self):
+        summary = iam_person_summary(
+            _payload({'iamId': '1000000002'}, ())
+        )
+        text = _export(render_person_summary(summary))
+        for row in ('username (none)', 'email (none)', 'mothra_id (none)',
+                    'user_types (none)', 'associations (none)'):
+            assert row in text
+        assert 'modified_at' not in text

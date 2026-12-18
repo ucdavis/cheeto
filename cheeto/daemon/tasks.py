@@ -155,8 +155,12 @@ async def _hippo_process(config: Config,
                          client: AsyncMongoClient,
                          author: User | None) -> None:
     tcfg = config.daemon.tasks.hippo
-    processor = HippoEventProcessor(client, config.hippo, author=author)
-    await processor.process(post_back=tcfg.post_back)
+    # The IAM client makes no request unless a CreateAccount event arrives
+    # without a Mothra ID.
+    async with AsyncIAMAPI(config.ucdiam) as iam_api:
+        processor = HippoEventProcessor(client, config.hippo, author=author,
+                                        iam_api=iam_api)
+        await processor.process(post_back=tcfg.post_back)
 
 
 async def _iam_sync(config: Config,

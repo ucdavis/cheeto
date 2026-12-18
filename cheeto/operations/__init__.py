@@ -1,4 +1,11 @@
-from .base import OPERATIONS, Operation, get_operation, operation_names
+from .base import (
+    OPERATIONS,
+    Operation,
+    OperationInfo,
+    get_operation,
+    operation_catalog,
+    operation_names,
+)
 from .apikey import CreateApiKey, RevokeApiKey
 from .email import SendUserEmail
 from .site import (
@@ -85,6 +92,7 @@ from .slurm import (
     RemoveSlurmQOS,
     SyncSlurm,
 )
+from .hippo import ReprocessHippoEvent, ReprocessHippoEventResult
 from .iam import (
     ReapOffboardedUsers,
     SyncAllUsersIAM,

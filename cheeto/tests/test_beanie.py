@@ -112,7 +112,13 @@ from ..operations import (
 from ..queries.storage import MountOptionResolver, effective_mount_options
 from ..queries.user import root_authorized_keys_text, root_ssh_keys
 
-from .conftest import MONGODB_PORT, access_links, seed_access_status_groups, status_link
+from .conftest import (
+    MONGODB_PORT,
+    access_links,
+    seed_access_status_groups,
+    status_link,
+    use_plain_console,
+)
 
 
 BEANIE_TEST_DB = 'cheeto_beanie_test'
@@ -8691,6 +8697,615 @@ class TestCreateAccountHomeStorage:
         user = await User.find_one(User.name == 'hippouser')
         keys = await SshKey.find(SshKey.user.id == user.id).to_list()
         assert keys == []
+
+
+# ---------------------------------------------------------------------------
+# HiPPO CreateAccount without a Mothra ID, and reprocessing Failed events
+# ---------------------------------------------------------------------------
+
+
+class _FakeIAM:
+    """Duck-typed AsyncIAMAPI: the two lookups the CreateAccount handler
+    makes, answered from dicts. Records every call."""
+
+    def __init__(self, people=None, usernames=None):
+        self.people = people or {}        # iam_id (int) -> person dict
+        self.usernames = usernames or {}  # kerberos username -> iam_id
+        self.calls: list[tuple] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return None
+
+    async def get_person(self, iam_id):
+        from ..iam_async import IAM_MISSING
+        self.calls.append(('get_person', iam_id))
+        return self.people.get(iam_id, IAM_MISSING)
+
+    async def resolve_iam_id(self, key, value):
+        from ..iam_async import IAM_MISSING
+        self.calls.append(('resolve_iam_id', key, value))
+        return self.usernames.get(value, IAM_MISSING)
+
+
+# A CreateAccount payload as HiPPO sends it for an account whose IAM data did
+# not propagate yet: `mothra` is null.
+_NO_MOTHRA_EVENT = {
+    'groups': [],
+    'accounts': [{'kerberos': 'tafuser', 'name': 'Taf User',
+                  'email': 'taf@x.test', 'iam': '1000000077',
+                  'mothra': None, 'key': '',
+                  'accessTypes': ['OpenOnDemand']}],
+    'cluster': 'hipposite',
+    'metadata': {},
+}
+_TAF_IAM_ID = 1000000077
+_TAF_PERSON = {'iamId': '1000000077', 'mothraId': '09990077',
+               'userId': 'tafuser'}
+_TAF_UID = 9990077
+
+
+def _taf_iam(**person_overrides) -> _FakeIAM:
+    return _FakeIAM(people={_TAF_IAM_ID: {**_TAF_PERSON, **person_overrides}})
+
+
+def _hippo_test_config(max_tries=3):
+    from ..config import HippoConfig
+    return HippoConfig(api_key='test', base_url='http://hippo.test',
+                       site_aliases={}, max_tries=max_tries)
+
+
+def _stub_hippo_email(monkeypatch) -> list:
+    """Replace SendUserEmail in operations.hippo; returns the list that
+    collects the mails the handlers would send."""
+    from ..operations import hippo as hippo_ops
+    sent: list = []
+
+    class _StubSendUserEmail:
+        @staticmethod
+        async def run(client, author, *, mail, hippo_client):
+            sent.append(mail)
+
+    monkeypatch.setattr(hippo_ops, 'SendUserEmail', _StubSendUserEmail)
+    return sent
+
+
+class TestCreateAccountMothraFallback:
+    """A CreateAccount event with no Mothra ID gets the uid/gid from the IAM
+    person record, or fails with an error that says why."""
+
+    def _event(self, **account_overrides):
+        account = {**_NO_MOTHRA_EVENT['accounts'][0], **account_overrides}
+        return {**_NO_MOTHRA_EVENT, 'accounts': [account]}
+
+    async def _run_handler(self, beanie_client, iam_api, event=None):
+        from ..hippoapi.models.queued_event_model import QueuedEventModel
+        from ..operations.hippo import CreateAccountHandler, HippoContext
+        await Site(name='hipposite', fqdn='hippo.test').insert()
+        upstream = QueuedEventModel.from_dict({
+            'id': 1, 'action': 'CreateAccount', 'status': 'Pending',
+            'data': event if event is not None else _NO_MOTHRA_EVENT,
+        })
+        record = HippoEvent(hippo_id=1, hippo_endpoint='http://hippo.test',
+                            action='CreateAccount', status='Pending',
+                            cluster='hipposite')
+        context = HippoContext(client=beanie_client, hippo_client=None,
+                               config=_hippo_test_config(),
+                               event_record=record, author=None,
+                               iam_api=iam_api)
+        await CreateAccountHandler().handle(upstream.data, context,
+                                            notify=False)
+
+    async def test_mothra_id_from_iam(self, beanie_client):
+        iam = _taf_iam()
+        await self._run_handler(beanie_client, iam)
+        user = await User.find_one(User.name == 'tafuser')
+        assert (user.uid, user.gid) == (_TAF_UID, _TAF_UID)
+        assert user.email == 'taf@x.test'
+        group = await Group.find_one(Group.name == 'tafuser')
+        assert group.gid == _TAF_UID
+        # The event's IAM ID is used as is: no username search.
+        assert iam.calls == [('get_person', _TAF_IAM_ID)]
+
+    async def test_no_iam_id_looks_up_by_username(self, beanie_client):
+        iam = _taf_iam()
+        iam.usernames['tafuser'] = _TAF_IAM_ID
+        await self._run_handler(beanie_client, iam,
+                                event=self._event(iam=None))
+        user = await User.find_one(User.name == 'tafuser')
+        assert user.uid == _TAF_UID
+        assert iam.calls == [('resolve_iam_id', 'username', 'tafuser'),
+                             ('get_person', _TAF_IAM_ID)]
+
+    async def test_event_mothra_id_needs_no_iam(self, beanie_client):
+        iam = _taf_iam()
+        await self._run_handler(beanie_client, iam,
+                                event=self._event(mothra='09990055'))
+        user = await User.find_one(User.name == 'tafuser')
+        assert user.uid == 9990055
+        assert iam.calls == []
+
+    async def test_iam_has_no_mothra_id_yet(self, beanie_client):
+        from ..operations.hippo import MissingMothraIDError
+        with pytest.raises(MissingMothraIDError, match='IAM has none yet'):
+            await self._run_handler(beanie_client, _taf_iam(mothraId=None))
+        assert await User.find_one(User.name == 'tafuser') is None
+
+    async def test_iam_has_no_person(self, beanie_client):
+        from ..operations.hippo import MissingMothraIDError
+        with pytest.raises(MissingMothraIDError, match='no person record'):
+            await self._run_handler(beanie_client, _FakeIAM())
+        assert await User.find_one(User.name == 'tafuser') is None
+
+    async def test_username_not_in_iam(self, beanie_client):
+        from ..operations.hippo import MissingMothraIDError
+        with pytest.raises(MissingMothraIDError, match='no person record'):
+            await self._run_handler(beanie_client, _FakeIAM(),
+                                    event=self._event(iam=None))
+
+    async def test_no_iam_client_is_a_clear_error(self, beanie_client):
+        # Used to be `TypeError: int() argument must be ... not 'NoneType'`.
+        from ..operations.hippo import MissingMothraIDError
+        with pytest.raises(MissingMothraIDError, match='no IAM client'):
+            await self._run_handler(beanie_client, None)
+        assert await User.find_one(User.name == 'tafuser') is None
+
+    async def test_iam_record_of_another_user_is_refused(self, beanie_client):
+        from ..operations.hippo import MissingMothraIDError
+        with pytest.raises(ValueError, match="belongs to 'someoneelse'") as e:
+            await self._run_handler(beanie_client,
+                                    _taf_iam(userId='someoneelse'))
+        assert not isinstance(e.value, MissingMothraIDError)
+        assert await User.find_one(User.name == 'tafuser') is None
+
+    async def test_existing_user_needs_no_mothra_id(self, beanie_client):
+        await CreateUser.run(
+            beanie_client, None, name='tafuser', email='taf@x.test',
+            uid=_TAF_UID, fullname='Taf User',
+        )
+        await self._run_handler(beanie_client, None)   # must not raise
+        site = await Site.find_one(Site.name == 'hipposite')
+        user = await User.find_one(User.name == 'tafuser')
+        assert await UserSiteInfo.find_one(
+            UserSiteInfo.user.id == user.id, UserSiteInfo.site.id == site.id,
+        ) is not None
+
+    async def test_live_processor_completes_on_first_try(
+        self, beanie_client, monkeypatch,
+    ):
+        from ..hippoapi.models.queued_event_model import QueuedEventModel
+        from ..operations.hippo import (
+            CreateAccountHandler,
+            HippoEventProcessor,
+            HippoHandlerRegistry,
+        )
+        _stub_hippo_email(monkeypatch)
+        await Site(name='hipposite', fqdn='hippo.test').insert()
+        registry = HippoHandlerRegistry()
+        registry.register(CreateAccountHandler())
+        processor = HippoEventProcessor(
+            beanie_client, _hippo_test_config(), registry=registry,
+            iam_api=_taf_iam(),
+        )
+        upstream = QueuedEventModel.from_dict({
+            'id': 1, 'action': 'CreateAccount', 'status': 'Pending',
+            'data': _NO_MOTHRA_EVENT,
+        })
+
+        await processor._process_events([upstream], object(), False)
+
+        record = await HippoEvent.find_one(HippoEvent.hippo_id == 1)
+        assert (record.status, record.n_tries) == ('Complete', 1)
+        assert (await User.find_one(User.name == 'tafuser')).uid == _TAF_UID
+
+    async def test_live_processor_failure_names_the_cause(
+        self, beanie_client, monkeypatch,
+    ):
+        from ..hippoapi.models.queued_event_model import QueuedEventModel
+        from ..operations.hippo import (
+            CreateAccountHandler,
+            HippoEventProcessor,
+            HippoHandlerRegistry,
+        )
+        _stub_hippo_email(monkeypatch)
+        await Site(name='hipposite', fqdn='hippo.test').insert()
+        registry = HippoHandlerRegistry()
+        registry.register(CreateAccountHandler())
+        processor = HippoEventProcessor(
+            beanie_client, _hippo_test_config(max_tries=1),
+            registry=registry, iam_api=_taf_iam(mothraId=None),
+        )
+        upstream = QueuedEventModel.from_dict({
+            'id': 1, 'action': 'CreateAccount', 'status': 'Pending',
+            'data': _NO_MOTHRA_EVENT,
+        })
+
+        await processor._process_events([upstream], object(), False)
+
+        record = await HippoEvent.find_one(HippoEvent.hippo_id == 1)
+        assert record.status == 'Failed'
+        assert 'MissingMothraIDError' in record.last_error
+        assert 'cheeto ng hippo reprocess' in record.last_error
+
+
+_OLD_ERROR = ("Traceback (most recent call last):\n  ...\n"
+              "TypeError: int() argument must be a string, a bytes-like "
+              "object or a real number, not 'NoneType'\n")
+_OLD_POSTBACK_AT = datetime.datetime(2026, 10, 1, 20, 38, 25)
+
+
+async def _insert_failed_event(hippo_id=3155, *, status='Failed',
+                               endpoint='http://hippo.test',
+                               action='CreateAccount',
+                               first_seen_at=None, data=None):
+    """A terminal HippoEvent as the processor leaves it after max_tries,
+    with the upstream payload in `raw`."""
+    data = data if data is not None else _NO_MOTHRA_EVENT
+    kwargs = {}
+    if first_seen_at is not None:
+        kwargs['first_seen_at'] = first_seen_at
+    record = HippoEvent(
+        hippo_id=hippo_id, hippo_endpoint=endpoint, action=action,
+        status=status, n_tries=3, last_error=_OLD_ERROR,
+        cluster='hipposite',
+        target_username=data['accounts'][0]['kerberos'],
+        raw={'id': hippo_id, 'action': action, 'status': 'Pending',
+             'data': data,
+             'createdAt': '2026-10-01T20:35:44.009655',
+             'updatedAt': '2026-10-01T20:35:44.009656'},
+        completed_at=_OLD_POSTBACK_AT, posted_back_at=_OLD_POSTBACK_AT,
+        **kwargs,
+    )
+    await record.insert()
+    return record
+
+
+class TestReprocessHippoEvent:
+    """A Failed event runs again from the payload stored on its record."""
+
+    async def _run(self, beanie_client, monkeypatch, iam, *,
+                   hippo_id=3155, postback_status=200, **kwargs):
+        from ..operations import ReprocessHippoEvent
+        from ..operations import hippo as hippo_ops
+        self.sent = _stub_hippo_email(monkeypatch)
+        self.postback = _FakePostbackEndpoint(postback_status)
+        monkeypatch.setattr(hippo_ops, 'event_queue_update_status',
+                            self.postback)
+        return await ReprocessHippoEvent.run(
+            beanie_client, None,
+            hippo_id=hippo_id, config=_hippo_test_config(),
+            hippo_client=object(), iam_api=iam, **kwargs,
+        )
+
+    async def _seed(self, **kwargs):
+        await Site(name='hipposite', fqdn='hippo.test').insert()
+        return await _insert_failed_event(**kwargs)
+
+    async def _record(self, hippo_id=3155):
+        return await HippoEvent.find_one(HippoEvent.hippo_id == hippo_id)
+
+    async def _history(self):
+        return await History.find(
+            History.op == 'reprocess_hippo_event',
+        ).to_list()
+
+    async def test_failed_event_completes(self, beanie_client, monkeypatch):
+        await self._seed()
+        result = await self._run(beanie_client, monkeypatch, _taf_iam())
+
+        assert result.outcome == 'complete'
+        assert result.error is None
+        assert (result.hippo_id, result.action, result.target_username) == (
+            3155, 'CreateAccount', 'tafuser',
+        )
+        user = await User.find_one(User.name == 'tafuser')
+        assert user.uid == _TAF_UID
+
+        record = await self._record()
+        assert record.status == 'Complete'
+        assert record.n_tries == 4
+        assert record.last_error is None
+        assert record.completed_at > _OLD_POSTBACK_AT
+        assert record.target_user.ref.id == user.id
+        # No --post: HiPPO was not told, and the record says so.
+        assert self.postback.calls == []
+        assert record.posted_back_at is None
+        assert result.posted_back is False
+
+        # The new-account email goes out by default.
+        assert len(self.sent) == 1
+        assert self.sent[0].emails == ['taf@x.test']
+
+        (hist,) = await self._history()
+        assert hist.changes['hippo_id'] == 3155
+        assert hist.changes['hippo_endpoint'] == 'http://hippo.test'
+        assert hist.changes['outcome'] == 'complete'
+        assert hist.changes['n_tries'] == 4
+        assert hist.changes['notify'] is True
+        assert hist.changes['post_back'] is False
+
+    async def test_notify_off_sends_no_email(self, beanie_client, monkeypatch):
+        await self._seed()
+        result = await self._run(beanie_client, monkeypatch, _taf_iam(),
+                                 notify=False)
+        assert result.outcome == 'complete'
+        assert self.sent == []
+
+    async def test_post_back(self, beanie_client, monkeypatch):
+        await self._seed()
+        result = await self._run(beanie_client, monkeypatch, _taf_iam(),
+                                 post_back=True)
+        assert result.posted_back is True
+        assert self.postback.calls == [(3155, 'Complete')]
+        record = await self._record()
+        assert record.posted_back_at > _OLD_POSTBACK_AT
+        assert (await self._history())[0].changes['posted_back'] is True
+
+    async def test_post_back_rejected_by_hippo(
+        self, beanie_client, monkeypatch,
+    ):
+        await self._seed()
+        result = await self._run(beanie_client, monkeypatch, _taf_iam(),
+                                 post_back=True, postback_status=400)
+        # The account exists; only the postback is still owed.
+        assert result.outcome == 'complete'
+        assert result.posted_back is False
+        assert self.postback.calls == [(3155, 'Complete')]
+        record = await self._record()
+        assert record.status == 'Complete'
+        assert record.posted_back_at is None
+
+    async def test_still_failing_stays_failed(
+        self, beanie_client, monkeypatch,
+    ):
+        await self._seed()
+        result = await self._run(beanie_client, monkeypatch,
+                                 _taf_iam(mothraId=None), post_back=True)
+
+        assert result.outcome == 'failed'
+        assert result.error.startswith('MissingMothraIDError: ')
+        assert await User.find_one(User.name == 'tafuser') is None
+        record = await self._record()
+        assert record.status == 'Failed'
+        assert record.n_tries == 4
+        assert 'MissingMothraIDError' in record.last_error
+        assert 'TypeError' not in record.last_error
+        # Nothing new to tell HiPPO or the user.
+        assert self.postback.calls == []
+        assert record.posted_back_at is not None
+        assert self.sent == []
+        # The attempt is still in History.
+        (hist,) = await self._history()
+        assert hist.changes['outcome'] == 'failed'
+        assert hist.changes['error'] == result.error
+
+    async def test_can_run_again_after_a_failed_attempt(
+        self, beanie_client, monkeypatch,
+    ):
+        await self._seed()
+        await self._run(beanie_client, monkeypatch, _taf_iam(mothraId=None))
+        result = await self._run(beanie_client, monkeypatch, _taf_iam())
+        assert result.outcome == 'complete'
+        assert (await self._record()).n_tries == 5
+
+    async def test_complete_event_is_refused(self, beanie_client, monkeypatch):
+        await self._seed()
+        await self._run(beanie_client, monkeypatch, _taf_iam())
+        # A second run must not handle or notify again.
+        with pytest.raises(ValueError, match='only a Failed event'):
+            await self._run(beanie_client, monkeypatch, _taf_iam())
+        assert self.sent == []
+        assert (await self._record()).n_tries == 4
+        assert len(await self._history()) == 1
+
+    async def test_unknown_event_is_refused(self, beanie_client, monkeypatch):
+        await self._seed()
+        with pytest.raises(ValueError, match='No HippoEvent 9999'):
+            await self._run(beanie_client, monkeypatch, _taf_iam(),
+                            hippo_id=9999)
+        assert await self._history() == []
+
+    async def test_event_of_another_endpoint_is_refused(
+        self, beanie_client, monkeypatch,
+    ):
+        await self._seed(endpoint='https://hippo.other.test')
+        with pytest.raises(ValueError, match='No HippoEvent 3155'):
+            await self._run(beanie_client, monkeypatch, _taf_iam())
+        record = await self._record()
+        assert (record.status, record.n_tries) == ('Failed', 3)
+        assert await User.find_one(User.name == 'tafuser') is None
+
+    async def test_action_without_handler_is_refused(
+        self, beanie_client, monkeypatch,
+    ):
+        from ..operations.hippo import HippoHandlerRegistry
+        await self._seed()
+        with pytest.raises(ValueError, match='No handler for action'):
+            await self._run(beanie_client, monkeypatch, _taf_iam(),
+                            registry=HippoHandlerRegistry())
+        assert (await self._record()).n_tries == 3
+
+
+class TestFindHippoEvents:
+
+    _DAY = datetime.datetime(2026, 10, 1, 12, 0, 0)
+
+    async def _seed(self):
+        day = datetime.timedelta(days=1)
+        await _insert_failed_event(3, first_seen_at=self._DAY + 2 * day)
+        await _insert_failed_event(1, first_seen_at=self._DAY)
+        await _insert_failed_event(2, first_seen_at=self._DAY + day,
+                                   action='CreateGroup')
+        await _insert_failed_event(4, first_seen_at=self._DAY,
+                                   status='Complete')
+        await _insert_failed_event(1, first_seen_at=self._DAY,
+                                   endpoint='https://hippo.other.test')
+
+    async def _ids(self, **kwargs):
+        from ..queries import find_hippo_events
+        kwargs.setdefault('endpoint', 'http://hippo.test')
+        return [ev.hippo_id for ev in await find_hippo_events(**kwargs)]
+
+    async def test_endpoint_scoped_oldest_first(self, beanie_client):
+        await self._seed()
+        assert await self._ids() == [1, 4, 2, 3]
+        assert await self._ids(endpoint='https://hippo.other.test') == [1]
+        assert await self._ids(endpoint='https://nope.test') == []
+
+    async def test_status_and_action(self, beanie_client):
+        await self._seed()
+        assert await self._ids(status='Failed') == [1, 2, 3]
+        assert await self._ids(status='Failed', action='CreateGroup') == [2]
+
+    async def test_hippo_ids(self, beanie_client):
+        await self._seed()
+        assert await self._ids(status='Failed', hippo_ids=[3, 4, 99]) == [3]
+
+    async def test_since_until_inclusive(self, beanie_client):
+        await self._seed()
+        day = datetime.timedelta(days=1)
+        utc = datetime.timezone.utc
+        since = (self._DAY + day).replace(tzinfo=utc)
+        assert await self._ids(status='Failed', since=since) == [2, 3]
+        assert await self._ids(status='Failed', until=since) == [1, 2]
+        assert await self._ids(status='Failed', since=since,
+                               until=since) == [2]
+
+
+class TestHippoReprocessCmd:
+    """`ng hippo reprocess`, with the IAM and HiPPO clients faked."""
+
+    def _args(self, db, **overrides):
+        from types import SimpleNamespace
+        args = dict(
+            db=db, author=None, quiet=True,
+            config=SimpleNamespace(hippo=_hippo_test_config(), ucdiam=None),
+            id=None, all=False, since=None, until=None, action=None,
+            post=False, notify=True, dry_run=False,
+        )
+        args.update(overrides)
+        return SimpleNamespace(**args)
+
+    async def _run(self, monkeypatch, args, iam=None):
+        from contextlib import contextmanager
+        from cheeto.cmds.ng import hippo as hippo_cmds
+        from ..operations import hippo as hippo_ops
+
+        @contextmanager
+        def fake_hippo_client(config, quiet=False):
+            yield object()
+
+        self.iam = iam if iam is not None else _taf_iam()
+        self.sent = _stub_hippo_email(monkeypatch)
+        self.postback = _FakePostbackEndpoint()
+        monkeypatch.setattr(hippo_ops, 'event_queue_update_status',
+                            self.postback)
+        monkeypatch.setattr(hippo_cmds, 'AsyncIAMAPI', lambda cfg: self.iam)
+        monkeypatch.setattr(hippo_cmds, 'hippoapi_client', fake_hippo_client)
+        use_plain_console(monkeypatch, hippo_cmds)
+        # @commands.register wraps the coroutine in a ponderosa SubCmd.
+        return await hippo_cmds.hippo_reprocess.func(args)
+
+    async def _seed(self):
+        await Site(name='hipposite', fqdn='hippo.test').insert()
+        await _insert_failed_event(3155)
+
+    async def _status(self, hippo_id=3155):
+        record = await HippoEvent.find_one(HippoEvent.hippo_id == hippo_id)
+        return record.status, record.n_tries
+
+    async def test_dry_run_changes_nothing(
+        self, beanie_client, monkeypatch, capsys,
+    ):
+        await self._seed()
+        rc = await self._run(
+            monkeypatch, self._args(beanie_client, all=True, dry_run=True),
+        )
+        assert rc == 0
+        assert 'Would reprocess 1 event(s)' in capsys.readouterr().err
+        assert await self._status() == ('Failed', 3)
+        assert await User.find_one(User.name == 'tafuser') is None
+        assert self.iam.calls == []
+        assert await History.find_all().count() == 0
+
+    async def test_by_id(self, beanie_client, monkeypatch, capsys):
+        await self._seed()
+        rc = await self._run(monkeypatch,
+                             self._args(beanie_client, id=[3155]))
+        assert rc == 0
+        assert await self._status() == ('Complete', 4)
+        assert (await User.find_one(User.name == 'tafuser')).uid == _TAF_UID
+        assert len(self.sent) == 1
+        assert self.postback.calls == []
+        err = capsys.readouterr().err
+        assert '1 complete' in err and '0 failed' in err
+
+    async def test_all_with_post_and_no_notify(
+        self, beanie_client, monkeypatch, capsys,
+    ):
+        await self._seed()
+        rc = await self._run(
+            monkeypatch,
+            self._args(beanie_client, all=True, post=True, notify=False),
+        )
+        assert rc == 0
+        assert await self._status() == ('Complete', 4)
+        assert self.sent == []
+        assert self.postback.calls == [(3155, 'Complete')]
+        assert 'posted back' in capsys.readouterr().err
+
+    async def test_all_time_frame_excludes_event(
+        self, beanie_client, monkeypatch, capsys,
+    ):
+        await self._seed()
+        future = datetime.datetime.now(datetime.timezone.utc) \
+            + datetime.timedelta(days=1)
+        rc = await self._run(
+            monkeypatch, self._args(beanie_client, all=True, since=future),
+        )
+        assert rc == 0
+        assert 'no Failed events match' in capsys.readouterr().err
+        assert await self._status() == ('Failed', 3)
+
+    async def test_handler_failure_returns_1(
+        self, beanie_client, monkeypatch, capsys,
+    ):
+        await self._seed()
+        rc = await self._run(monkeypatch, self._args(beanie_client, all=True),
+                             iam=_taf_iam(mothraId=None))
+        assert rc == 1
+        assert await self._status() == ('Failed', 4)
+        err = capsys.readouterr().err
+        assert 'failed: MissingMothraIDError' in err
+        assert '0 complete' in err and '1 failed' in err
+
+    async def test_ids_that_cannot_be_reprocessed(
+        self, beanie_client, monkeypatch, capsys,
+    ):
+        await self._seed()
+        await _insert_failed_event(77, status='Complete')
+        rc = await self._run(
+            monkeypatch, self._args(beanie_client, id=[3155, 77, 9999]),
+        )
+        # The good one still runs; the command reports the other two.
+        assert rc == 1
+        assert await self._status() == ('Complete', 4)
+        assert await self._status(77) == ('Complete', 3)
+        err = capsys.readouterr().err
+        assert '77: status is Complete, not Failed' in err
+        assert '9999: no HippoEvent for endpoint http://hippo.test' in err
+
+    async def test_filters_need_all(self, beanie_client, monkeypatch, capsys):
+        await self._seed()
+        rc = await self._run(
+            monkeypatch,
+            self._args(beanie_client, id=[3155], action='CreateAccount'),
+        )
+        assert rc == 1
+        assert 'only apply with --all' in capsys.readouterr().err
+        assert await self._status() == ('Failed', 3)
 
 
 class TestCreateGroupHandler:

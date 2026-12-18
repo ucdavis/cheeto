@@ -672,3 +672,20 @@ def slapd_ldap_config(start_slapd):
         pool_max_connections=3,
         pool_idle_connections=1,
     )
+
+
+def use_plain_console(monkeypatch, cmd_module) -> None:
+    """Make `Console()` in a command module render without color.
+
+    CI sets FORCE_COLOR. Rich then styles and highlights the output even
+    when it is captured, and the ANSI codes split the text a test looks for
+    ('1 complete' becomes '<bold>1<reset><green> complete'). The replacement
+    still writes to stderr, so `capsys` sees it, and it is wide enough that
+    no table cell is cut.
+    """
+    from rich.console import Console as RichConsole
+    monkeypatch.setattr(
+        cmd_module, 'Console',
+        lambda: RichConsole(stderr=True, force_terminal=False,
+                            soft_wrap=True, width=200),
+    )

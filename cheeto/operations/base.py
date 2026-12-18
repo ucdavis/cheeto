@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import logging
+import re
 import sys
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
-from typing import Any, Final
+from typing import Any, Final, NamedTuple
 
 from pymongo import AsyncMongoClient
 from pymongo.asynchronous.client_session import AsyncClientSession
@@ -59,6 +60,46 @@ def get_operation(op_name: str) -> type['Operation'] | None:
     """The Operation subclass registered under `op_name`, or None."""
     _load_all_ops()
     return OPERATIONS.get(op_name)
+
+
+class OperationInfo(NamedTuple):
+    """One row of `operation_catalog()`."""
+
+    name: str
+    # The operations module the op lives in ('user', 'slurm', ...).
+    category: str
+    # First sentence of the op's docstring; '' when it has none.
+    summary: str
+
+
+# End of the first sentence: sentence punctuation before whitespace, but not
+# the period of an abbreviation.
+_SENTENCE_END_RE = re.compile(r'(?<!e\.g)(?<!i\.e)(?<!vs)(?<!etc)[.!?](?=\s)')
+
+
+def _first_sentence(doc: str | None) -> str:
+    """First sentence of a docstring's first paragraph, on one line."""
+    paragraph = (doc or '').strip().split('\n\n', 1)[0]
+    text = ' '.join(paragraph.split())
+    match = _SENTENCE_END_RE.search(text)
+    return text[:match.end()] if match else text
+
+
+def operation_catalog() -> list[OperationInfo]:
+    """Every registered Operation, sorted by category then op_name.
+
+    Reads the docstring from the class's own `__dict__`: an op that extends
+    another op without a docstring must not show its parent's summary."""
+    _load_all_ops()
+    rows = [
+        OperationInfo(
+            name=name,
+            category=cls.__module__.rpartition('.')[2],
+            summary=_first_sentence(cls.__dict__.get('__doc__')),
+        )
+        for name, cls in OPERATIONS.items()
+    ]
+    return sorted(rows, key=lambda row: (row.category, row.name))
 
 
 def normalize_max_deletions(max_deletions: int | None) -> int | None:

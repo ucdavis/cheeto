@@ -7,19 +7,22 @@ from .. import commands
 from ...constants import HIPPO_EVENT_ACTIONS, HIPPO_EVENT_STATUSES
 from ...hippoapi.api.action import action_sync_puppet_accounts
 from ...hippoapi.api.event_queue import event_queue_pending_events
+from ...iam_async import AsyncIAMAPI
 from ...log import Console
 from ...models.group import Group
 from ...models.hippo import HippoEvent
 from ...models.site import Site
 from ...models.user import User
+from ...operations import ReprocessHippoEvent
 from ...operations.hippo import (
     HippoEventProcessor,
     filter_events,
     hippoapi_client,
 )
+from ...queries import find_hippo_events
 from ...yaml import print_yaml
 from . import parent
-from ._args import site_args, user_args, yaml_args
+from ._args import site_args, user_args, utc_datetime_arg, yaml_args
 
 
 @commands.register('ng', 'hippo',
@@ -32,14 +35,17 @@ def hippo_cmd(args: Namespace):
                    help='Process pending events from the HiPPO API')
 async def hippo_process(args: Namespace):
     console = Console()
-    processor = HippoEventProcessor(
-        args.db, args.config.hippo, author=args.author,
-    )
-    await processor.process(
-        post_back=args.post,
-        event_type=args.type,
-        event_id=args.id,
-    )
+    # The IAM client makes no request unless a CreateAccount event arrives
+    # without a Mothra ID.
+    async with AsyncIAMAPI(args.config.ucdiam) as iam_api:
+        processor = HippoEventProcessor(
+            args.db, args.config.hippo, author=args.author, iam_api=iam_api,
+        )
+        await processor.process(
+            post_back=args.post,
+            event_type=args.type,
+            event_id=args.id,
+        )
     console.print('[green]Done processing events[/]')
 
 
@@ -52,6 +58,153 @@ def _(parser: ArgParser):
     parser.add_argument('--type', choices=list(HIPPO_EVENT_ACTIONS),
                         default=None,
                         help='Process only events of this action')
+
+
+# ---------------------------------------------------------------------------
+# `ng hippo reprocess` — run the handler again for Failed events
+# ---------------------------------------------------------------------------
+
+
+def _error_summary(last_error: str | None) -> str:
+    """The exception line of a stored traceback."""
+    lines = (last_error or '').strip().splitlines()
+    return lines[-1] if lines else ''
+
+
+@commands.register('ng', 'hippo', 'reprocess',
+                   help='Run the handler again for Failed HippoEvents '
+                        '(--id ID... or --all), from the stored payload')
+async def hippo_reprocess(args: Namespace):
+    console = Console()
+    if args.id and (args.since or args.until or args.action):
+        console.print('[red]--since, --until and --action only apply '
+                      'with --all[/]')
+        return 1
+
+    endpoint = args.config.hippo.base_url
+    events = await find_hippo_events(
+        endpoint=endpoint, status='Failed', action=args.action,
+        hippo_ids=args.id, since=args.since, until=args.until,
+    )
+
+    # An explicit ID that is not a Failed event of this endpoint is an error
+    # of its own; say which case it is.
+    rejected = 0
+    if args.id:
+        selected = {ev.hippo_id for ev in events}
+        missing = [i for i in dict.fromkeys(args.id) if i not in selected]
+        others = {
+            ev.hippo_id: ev for ev in await find_hippo_events(
+                endpoint=endpoint, hippo_ids=missing,
+            )
+        } if missing else {}
+        for hippo_id in missing:
+            rejected += 1
+            if hippo_id in others:
+                console.print(
+                    f'  [red]{hippo_id}: status is '
+                    f'{others[hippo_id].status}, not Failed[/]'
+                )
+            else:
+                console.print(
+                    f'  [red]{hippo_id}: no HippoEvent for endpoint '
+                    f'{endpoint}[/]'
+                )
+
+    if not events:
+        if not rejected:
+            console.print('[dim](no Failed events match)[/]')
+        return 1 if rejected else 0
+
+    if args.dry_run:
+        table = Table(title=f'Would reprocess {len(events)} event(s)')
+        table.add_column('hippo_id', style='cyan')
+        table.add_column('action', style='green')
+        table.add_column('site')
+        table.add_column('target', style='magenta')
+        table.add_column('tries')
+        table.add_column('first_seen', style='dim')
+        table.add_column('last_error', style='red')
+        for ev in events:
+            site_name = ev.site.name if ev.site and hasattr(ev.site, 'name') else ''
+            ts = ev.first_seen_at.strftime('%Y-%m-%d %H:%M') if ev.first_seen_at else ''
+            table.add_row(
+                str(ev.hippo_id), ev.action, site_name,
+                ev.target_username or '', str(ev.n_tries), ts,
+                _error_summary(ev.last_error),
+            )
+        console.print(table)
+        return 1 if rejected else 0
+
+    failed = 0
+    async with AsyncIAMAPI(args.config.ucdiam) as iam_api:
+        with hippoapi_client(args.config.hippo, quiet=args.quiet) as client:
+            for ev in events:
+                label = (f'[bold]{ev.hippo_id}[/] {ev.action} '
+                         f'{ev.target_username or ""}')
+                try:
+                    result = await ReprocessHippoEvent.run(
+                        args.db, args.author,
+                        hippo_id=ev.hippo_id,
+                        config=args.config.hippo,
+                        hippo_client=client,
+                        iam_api=iam_api,
+                        notify=args.notify,
+                        post_back=args.post,
+                    )
+                except ValueError as e:
+                    console.print(f'  {label} -> [red]{e}[/]')
+                    failed += 1
+                    continue
+                if result.outcome != 'complete':
+                    console.print(f'  {label} -> [red]failed: {result.error}[/]')
+                    failed += 1
+                    continue
+                posted = ''
+                if args.post:
+                    posted = (' (posted back)' if result.posted_back
+                              else ' [yellow](postback failed)[/]')
+                console.print(f'  {label} -> [green]complete[/]{posted}')
+
+    console.print(
+        f'Reprocessed {len(events)} event(s): '
+        f'[green]{len(events) - failed} complete[/], '
+        f'[red]{failed} failed[/]'
+    )
+    return 1 if failed or rejected else 0
+
+
+@hippo_reprocess.args()
+def _(parser: ArgParser):
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument('--id', type=int, nargs='+', default=None,
+                       metavar='ID',
+                       help='Reprocess these HiPPO event ids')
+    which.add_argument('--all', action='store_true', default=False,
+                       help='Reprocess every Failed event (narrow with '
+                            '--since, --until, --action)')
+    parser.add_argument('--since', type=utc_datetime_arg, default=None,
+                        metavar='WHEN',
+                        help='With --all: only events first seen at/after '
+                             'this date or datetime (e.g. 2026-10-01 or '
+                             '"2026-10-01 14:00"); naive values are UTC')
+    parser.add_argument('--until', type=utc_datetime_arg, default=None,
+                        metavar='WHEN',
+                        help='With --all: only events first seen at/before '
+                             'this date or datetime (inclusive)')
+    parser.add_argument('--action', choices=list(HIPPO_EVENT_ACTIONS),
+                        default=None,
+                        help='With --all: only events of this action')
+    parser.add_argument('--post', action='store_true', default=False,
+                        help='Post Complete back to HiPPO for each event '
+                             'that succeeds')
+    parser.add_argument('--no-notify', dest='notify', action='store_false',
+                        default=True,
+                        help='Do not send the email the handler sends on '
+                             'success (e.g. the new-account email)')
+    parser.add_argument('--dry-run', action='store_true', default=False,
+                        help='List the events that would be reprocessed; '
+                             'change nothing')
 
 
 @yaml_args.apply()

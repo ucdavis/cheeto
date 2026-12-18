@@ -4,6 +4,7 @@ Covers:
   - `cheeto.iam_async`: response classification, build_ucdiam_info purity.
   - `cheeto.operations.iam`: SyncUserIAM full state machine, SyncAllUsersIAM
     driver tally, ReapOffboardedUsers flip.
+  - `ng iam query`: the identifier lookup and the command itself.
 
 Network is mocked via httpx.MockTransport injected through AsyncIAMAPI's
 `httpx_client` constructor knob — no real HTTP, no respx dependency.
@@ -46,7 +47,12 @@ from ..operations import (
 from ..operations.iam import _iam_user_fields
 from ..queries import resolve_access_names
 
-from .conftest import MONGODB_PORT, seed_access_status_groups, status_link
+from .conftest import (
+    MONGODB_PORT,
+    seed_access_status_groups,
+    status_link,
+    use_plain_console,
+)
 
 
 BEANIE_TEST_DB = 'cheeto_iam_test'
@@ -1283,6 +1289,197 @@ class TestResolveIamIdByEmail:
             return _iam_response([])
         async with make_iam_api(handler) as api:
             assert await api.resolve_iam_id_by_email('nope@x.test') is IAM_MISSING
+
+
+# ---------------------------------------------------------------------------
+# find_user_bundle / `ng iam query` — lookup without a cheeto User
+# ---------------------------------------------------------------------------
+
+
+class TestFindUserBundle:
+    """Each identifier kind resolves through its own search endpoint, then
+    the same person fetch."""
+
+    def _api(self, seen, **kwargs):
+        kwargs.setdefault('person', [PERSON_RICH])
+        return make_iam_api(make_iam_handler(
+            on_request=lambda req: seen.append(req), **kwargs,
+        ))
+
+    @staticmethod
+    def _paths(seen):
+        return [req.url.path for req in seen]
+
+    async def test_by_username(self):
+        seen = []
+        async with self._api(seen) as api:
+            bundle = await api.find_user_bundle('username', 'jdoe')
+        assert bundle.person == PERSON_RICH
+        assert self._paths(seen)[:2] == [
+            '/iam/people/prikerbacct/search', '/iam/people/1000000001',
+        ]
+        assert seen[0].url.params['userId'] == 'jdoe'
+
+    async def test_by_email(self):
+        seen = []
+        async with self._api(seen, contact=[{'iamId': '1000000001'}]) as api:
+            bundle = await api.find_user_bundle('email', 'jdoe@ucdavis.edu')
+        assert bundle.person == PERSON_RICH
+        assert self._paths(seen)[:2] == [
+            '/iam/people/contactinfo/search', '/iam/people/1000000001',
+        ]
+        assert seen[0].url.params['email'] == 'jdoe@ucdavis.edu'
+
+    async def test_by_iam_id_skips_the_search(self):
+        seen = []
+        async with self._api(seen) as api:
+            bundle = await api.find_user_bundle('iam_id', 1000000001)
+        assert bundle.person == PERSON_RICH
+        assert self._paths(seen)[0] == '/iam/people/1000000001'
+
+    @pytest.mark.parametrize('mothra_id', [1000001, '1000001', '01000001'])
+    async def test_by_mothra_id_sends_padded_form(self, mothra_id):
+        # IAM only matches the zero-padded 8-digit string.
+        seen = []
+        async with self._api(seen) as api:
+            bundle = await api.find_user_bundle('mothra_id', mothra_id)
+        assert bundle.person == PERSON_RICH
+        assert self._paths(seen)[:2] == [
+            '/iam/people/search', '/iam/people/1000000001',
+        ]
+        assert seen[0].url.params['mothraId'] == '01000001'
+
+    @pytest.mark.parametrize('key, value', [
+        ('username', 'ghost'),
+        ('email', 'ghost@x.test'),
+        ('iam_id', 1),
+        ('mothra_id', 1),
+    ])
+    async def test_unresolved_returns_missing(self, key, value):
+        seen = []
+        async with self._api(seen, person=[]) as api:
+            assert await api.find_user_bundle(key, value) is IAM_MISSING
+        # One search (or one direct person fetch), nothing after the miss.
+        assert len(seen) == 1
+
+    async def test_resolved_but_no_person_returns_missing(self):
+        seen = []
+        async with self._api(seen, person=[],
+                             prikerb=[{'iamId': '1000000001'}]) as api:
+            assert await api.find_user_bundle('username', 'jdoe') is IAM_MISSING
+
+    async def test_unknown_key_raises(self):
+        async with self._api([]) as api:
+            with pytest.raises(ValueError, match='Unknown IAM lookup key'):
+                await api.find_user_bundle('uid', 1000001)
+
+    async def test_resolve_iam_id_stops_before_the_person_fetch(self):
+        seen = []
+        async with self._api(seen) as api:
+            assert await api.resolve_iam_id('username', 'jdoe') == 1000000001
+            assert await api.resolve_iam_id('mothra_id', 1000001) == 1000000001
+        assert self._paths(seen) == [
+            '/iam/people/prikerbacct/search', '/iam/people/search',
+        ]
+
+    async def test_resolve_iam_id_passes_an_iam_id_through(self):
+        # No request: only get_person decides if the person exists.
+        seen = []
+        async with self._api(seen, person=[]) as api:
+            assert await api.resolve_iam_id('iam_id', '1000000001') == 1000000001
+        assert seen == []
+
+    async def test_resolve_iam_id_missing(self):
+        async with self._api([], person=[]) as api:
+            assert await api.resolve_iam_id('email', 'ghost@x.test') is IAM_MISSING
+
+    async def test_transient_error_propagates(self):
+        async with make_iam_api(make_iam_handler(raise_transport=True)) as api:
+            with pytest.raises(IAMTransientError):
+                await api.find_user_bundle('mothra_id', 1000001)
+
+
+class TestIamQueryCmd:
+    """`ng iam query`: no User document exists in any of these tests."""
+
+    @staticmethod
+    def _args(**ident):
+        from types import SimpleNamespace
+        args = dict(user=None, email=None, iam_id=None, mothra_id=None,
+                    yaml=True, config=SimpleNamespace(ucdiam=None))
+        args.update(ident)
+        return SimpleNamespace(**args)
+
+    @staticmethod
+    async def _run(monkeypatch, args, handler):
+        # @commands.register wraps the coroutine in a ponderosa SubCmd.
+        from cheeto.cmds.ng import iam as iam_cmds
+        monkeypatch.setattr(iam_cmds, 'AsyncIAMAPI',
+                            lambda cfg: make_iam_api(handler))
+        use_plain_console(monkeypatch, iam_cmds)
+        return await iam_cmds.iam_query_cmd.func(args)
+
+    @pytest.mark.parametrize('ident', [
+        {'user': 'jdoe'},
+        {'iam_id': 1000000001},
+        {'mothra_id': '01000001'},
+    ])
+    async def test_yaml_output(self, monkeypatch, capsys, ident):
+        from ruamel.yaml import YAML
+        handler = make_iam_handler(
+            person=[PERSON_RICH], associations=[ASSOC_JANE_DEPT_A],
+            division={'ORG-A': [DIVISION_A]},
+        )
+        rc = await self._run(monkeypatch, self._args(**ident), handler)
+        assert rc == 0
+        assert await User.find_all().count() == 0
+        data = YAML(typ='safe').load(capsys.readouterr().out)
+        assert data['username'] == 'jdoe'
+        assert data['fullname'] == 'Jane Doe'
+        assert data['email'] == 'jdoe@ucdavis.edu'
+        assert data['iam_id'] == 1000000001
+        assert data['mothra_id'] == 1000001
+        assert data['user_types'] == ['employee', 'staff']
+        assert data['associations'] == [{
+            'org_name': 'EXAMPLE COLLEGE A',
+            'dept_name': 'EXAMPLE DEPARTMENT A',
+            'title': 'STAFF-TITLE',
+            'title_type': 'Staff',
+        }]
+
+    async def test_panel_output(self, monkeypatch, capsys):
+        handler = make_iam_handler(person=[PERSON_RICH])
+        rc = await self._run(
+            monkeypatch, self._args(user='jdoe', yaml=False), handler,
+        )
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert captured.out == ''
+        assert 'IAM query: jdoe' in captured.err
+        assert 'jdoe@ucdavis.edu' in captured.err
+
+    async def test_miss_returns_1(self, monkeypatch, capsys):
+        rc = await self._run(monkeypatch, self._args(email='ghost@x.test'),
+                             make_iam_handler(person=[]))
+        assert rc == 1
+        captured = capsys.readouterr()
+        assert captured.out == ''
+        assert 'No IAM record for email ghost@x.test' in captured.err
+
+    async def test_transient_error_returns_1(self, monkeypatch, capsys):
+        rc = await self._run(monkeypatch, self._args(iam_id=1000000001),
+                             make_iam_handler(person_status=503))
+        assert rc == 1
+        captured = capsys.readouterr()
+        assert captured.out == ''
+        assert 'IAM query failed' in captured.err
+
+    def test_mothra_id_argtype(self):
+        from argparse import ArgumentTypeError
+        from cheeto.cmds.ng.iam import _mothra_id_arg
+        assert _mothra_id_arg('1000001') == '01000001'
+        with pytest.raises(ArgumentTypeError, match='Invalid Mothra ID'):
+            _mothra_id_arg('jdoe')
 
 
 class TestCreateUserFromIAM:
