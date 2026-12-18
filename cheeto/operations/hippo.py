@@ -88,8 +88,8 @@ def _hippo_to_cheeto_access(access_types: list[str] | None) -> set[str]:
 # `@dataclass` looks up each string annotation's name on the module to find
 # ClassVar/InitVar fields, and under PEP 810 lazy imports that lookup reifies
 # the import: defining HippoContext would load pymongo and beanie. This module
-# is loaded for the op registry (ReprocessHippoEvent), which `cheeto --help`
-# builds, so its import must stay light. See cheeto/__init__.py.
+# is loaded whenever the op registry is built (it holds ReprocessHippoEvent),
+# so its import must stay light. See cheeto/__init__.py.
 
 
 class ParsedEventContext:

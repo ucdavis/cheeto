@@ -53,9 +53,9 @@ Uses **ponderosa** `CmdTree` for hierarchical subcommands. Commands are register
 
 - An import that exists only for its side effect (`@commands.register`, `@app.task`) must use `importlib.import_module(...)`, which is always eager. See `cheeto/cmds/__main__.py`, `cheeto/cmds/ng/__init__.py`, `cheeto/daemon/app.py`.
 - A package whose from-imports must execute sets `__eager_imports__ = True` before them (`cheeto/models/__init__.py`). On a package `__init__` the marker covers every module in that package.
-- The `OPERATIONS` registry is complete only after `operation_names()` or `get_operation()` ran (`cheeto/operations/base.py`). Do not call them at parser-build time; `cheeto/cmds/ng/history.py` shows the lazy `choices` pattern.
+- The `OPERATIONS` registry is complete only after `operation_names()`, `operation_catalog()` or `get_operation()` ran (`cheeto/operations/base.py`). Do not call them at parser-build time; `cheeto/cmds/ng/history.py` shows the lazy `choices` pattern. The argument must also set `metavar`: without one, `add_argument` reads the choices when the parser is built.
 - Do not copy module namespaces (`globals()`, `vars(module)`). A name that was never touched is still a lazy proxy.
-- A module that `cheeto/operations/__init__.py` re-exports from is loaded when the op registry is built, and `cheeto --help` builds it. Keep its import light. `@dataclass` resolves each string annotation's name on the module, which reifies a lazy import: do not make a dataclass there with a field typed as a pymongo or beanie name (`cheeto/operations/hippo.py` uses plain classes for this reason).
+- A module that `cheeto/operations/__init__.py` re-exports from is loaded when the op registry is built (`ng history --op`, `ng history list ops`). Keep its import light. `@dataclass` resolves each string annotation's name on the module, which reifies a lazy import: do not make a dataclass there with a field typed as a pymongo or beanie name (`cheeto/operations/hippo.py` uses plain classes for this reason).
 
 `cheeto/tests/test_lazy_imports.py` is the tripwire. It runs subprocess probes in eager and lazy mode and asserts that the command tree, the celery tasks, the op registry and the model rebuilds match, and that `cheeto --help` does not load pymongo, beanie, celery, bonsai, IPython or sh.
 

@@ -1,4 +1,11 @@
-from .base import OPERATIONS, Operation, get_operation, operation_names
+from .base import (
+    OPERATIONS,
+    Operation,
+    OperationInfo,
+    get_operation,
+    operation_catalog,
+    operation_names,
+)
 from .email import SendUserEmail
 from .site import (
     AddSiteAlias,
